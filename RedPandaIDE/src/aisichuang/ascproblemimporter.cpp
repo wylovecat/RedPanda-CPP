@@ -23,10 +23,26 @@
 #include "../utils.h"
 
 #include <QDir>
+#include <QFile>
 #include <QRegularExpression>
 
 /** Used when the site does not state a limit, so a hung program still ends. */
 static const qlonglong ASC_FALLBACK_TIME_LIMIT_MS = 2000;
+
+/**
+ * Writes text as UTF-8 no matter what the locale says.
+ *
+ * QtUtils::stringToFile lets QTextStream fall back to the local 8-bit codec,
+ * which on a Chinese Windows is GB2312: the statement files end up in bytes
+ * the Linux build never produces, so imported 题面/样例编码随机器区域设置变。
+ */
+static bool ascWriteUtf8(const QString& text, const QString& fileName)
+{
+    QFile file(fileName);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        return false;
+    return file.write(text.toUtf8()) != -1;
+}
 
 AscProblemImporter::AscProblemImporter(AscClient* client, QObject* parent):
     QObject(parent),
@@ -87,7 +103,7 @@ AscImportedProblem AscProblemImporter::writeProblem(const AscStatement& statemen
 
     // Never clobber work the user already has in place.
     if (!fileExists(imported.sourcePath))
-        stringToFile(templateText, imported.sourcePath);
+        ascWriteUtf8(templateText, imported.sourcePath);
 
     POJProblem problem = std::make_shared<OJProblem>();
     problem->setName(QStringLiteral("%1 %2").arg(displayId, statement.title).trimmed());
@@ -122,8 +138,8 @@ AscImportedProblem AscProblemImporter::writeProblem(const AscStatement& statemen
         if (!expected.endsWith(QLatin1Char('\n')))
             expected += QLatin1Char('\n');
 
-        stringToFile(input, inputPath);
-        stringToFile(expected, expectedPath);
+        ascWriteUtf8(input, inputPath);
+        ascWriteUtf8(expected, expectedPath);
 
         POJProblemCase problemCase = std::make_shared<OJProblemCase>();
         problemCase->setName(tr("Sample %1").arg(i + 1));
@@ -141,7 +157,7 @@ AscImportedProblem AscProblemImporter::writeProblem(const AscStatement& statemen
         QString markdown = statement.rawMarkdown.isEmpty()
                 ? Asc::statementToMarkdown(statement)
                 : statement.rawMarkdown;
-        stringToFile(markdown, getFilePath(folder, displayId + QStringLiteral(".md")));
+        ascWriteUtf8(markdown, getFilePath(folder, displayId + QStringLiteral(".md")));
     }
 
     imported.problem = problem;
