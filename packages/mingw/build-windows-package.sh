@@ -20,7 +20,7 @@ OUT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 if [[ -z "${MSYSTEM:-}" ]]; then
   echo "错误：请在开始菜单打开「MSYS2 MSYS」终端后再运行本脚本。" >&2
-  echo "（脚本依赖 /mingw64/bin/cmake、/mingw32/bin/makensis 这些 MSYS2 里的路径）" >&2
+  echo "（脚本依赖 /mingw64/bin/cmake、/mingw64/bin/makensis 这些 MSYS2 里的路径）" >&2
   exit 1
 fi
 

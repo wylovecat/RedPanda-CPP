@@ -9,7 +9,7 @@
 
 ## 1. 装 MSYS2
 
-https://www.msys2.org 按默认路径装好。之后所有命令都在开始菜单的 **「MSYS2 MSYS」** 终端里执行——不是 CMD、不是 PowerShell、不是 Git Bash（脚本里的 `/mingw64/bin/cmake`、`/mingw32/bin/makensis` 只有在这个环境下才存在，脚本第一步也会拦住你）。
+https://www.msys2.org 按默认路径装好。之后所有命令都在开始菜单的 **「MSYS2 MSYS」** 终端里执行——不是 CMD、不是 PowerShell、不是 Git Bash（脚本里的 `/mingw64/bin/cmake`、`/mingw64/bin/makensis` 只有在这个环境下才存在，脚本第一步也会拦住你）。
 
 磁盘留 15 GB 以上（源码 + Qt + 构建中间产物 + NSIS 打包）。
 

@@ -113,7 +113,8 @@ done
 BUILD_DIR="${TEMP}/redpanda-xp-${PROFILE}-build"
 ASTYLE_BUILD_DIR="${BUILD_DIR}/astyle"
 PACKAGE_DIR="${TEMP}/redpanda-xp-${PROFILE}-pkg"
-NSIS="/mingw32/bin/makensis"
+# mingw-w64-i686-nsis 已从 MSYS2 仓库下架，改用 x86_64 版 makensis。
+NSIS="/mingw64/bin/makensis"
 _7Z="/mingw64/bin/7z"
 CMAKE="/mingw64/bin/cmake"
 NINJA="/mingw64/bin/ninja"
@@ -157,9 +158,11 @@ mkdir -p /c/Qt "${BUILD_DIR}" "${PACKAGE_DIR}" "${TARGET_DIR}" "${ASTYLE_BUILD_D
 
 ## install deps
 
+# mingw-w64-i686-nsis 已从 MSYS2 官方仓库下架（只剩 x86_64 / ucrt / clang 变体），
+# 这里装 x86_64 版，NSIS 变量同步指向 /mingw64/bin/makensis。
 pacman -S --noconfirm --needed \
   mingw-w64-x86_64-{7zip,cmake,ninja} \
-  mingw-w64-i686-nsis \
+  mingw-w64-x86_64-nsis \
   curl git
 
 if [[ ! -f "$ASSETS_DIR/$QT_ARCHIVE" ]]; then
