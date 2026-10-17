@@ -33,7 +33,9 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QTimer>
+#ifndef QT_NO_SSL
 #include <QSslSocket>
+#endif
 #include <QtTest>
 
 static QJsonObject jsonOf(const QString& text)
@@ -537,9 +539,14 @@ void TestAisichuang::live_login_and_statement()
     if (mPhone.isEmpty() || mPassword.isEmpty())
         QSKIP("ASC_PHONE / ASC_PASSWORD are not set");
 
+#ifndef QT_NO_SSL
     qInfo() << "ssl support:" << QSslSocket::supportsSsl()
             << QSslSocket::sslLibraryBuildVersionString();
     QVERIFY2(QSslSocket::supportsSsl(), "Qt cannot do TLS here, so https would never work");
+#else
+    // XP 兼容版 Qt（qtbase-xp）编译时关闭了 SSL，https 一律不可用。
+    QSKIP("This Qt build has SSL disabled (QT_NO_SSL); https would never work");
+#endif
 
     AscClient client;
     client.setBaseUrl(QStringLiteral("https://www.aisichuang.net/tiku"));
