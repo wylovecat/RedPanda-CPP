@@ -35,10 +35,18 @@ pacman -S --noconfirm --needed git tar zstd curl unzip
 echo "==> 取源码：$BRANCH"
 mkdir -p "$WORK_DIR"
 if [[ -d "$WORK_DIR/RedPanda-CPP/.git" ]]; then
-  git -C "$WORK_DIR/RedPanda-CPP" fetch origin "$BRANCH"
-  git -C "$WORK_DIR/RedPanda-CPP" checkout -B "$BRANCH" FETCH_HEAD
-  # 保留已下载的 assets/（Qt、工具链）与上次产物 dist/
-  git -C "$WORK_DIR/RedPanda-CPP" clean -fd -e assets -e dist
+  REPO="$WORK_DIR/RedPanda-CPP"
+  git -C "$REPO" fetch origin "$BRANCH"
+  # 本地有未推送的提交时绝不能 checkout -B 硬重置（会把它们从分支上抹掉），
+  # 这时直接按当前工作区构建；只有不领先远端时才同步。
+  ahead="$(git -C "$REPO" rev-list --count FETCH_HEAD..HEAD)"
+  if [[ "$ahead" -gt 0 ]]; then
+    echo "提示：本地分支领先 origin/$BRANCH $ahead 个提交（尚未推送），按本地代码构建。"
+  else
+    git -C "$REPO" checkout -B "$BRANCH" FETCH_HEAD
+    # 保留已下载的 assets/（Qt、工具链）与上次产物 dist/
+    git -C "$REPO" clean -fd -e assets -e dist
+  fi
 else
   # 全量克隆：CMake 会用 git rev-list 计数生成版本号，浅克隆会让版本数字不准
   git clone -b "$BRANCH" "$REPO_URL" "$WORK_DIR/RedPanda-CPP"

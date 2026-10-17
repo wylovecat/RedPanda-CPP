@@ -120,7 +120,18 @@ OLD_PATH=$PATH
 BUILD_DIR="${TEMP}/redpanda-mingw-${MSYSTEM}-build"
 ASTYLE_BUILD_DIR="${BUILD_DIR}/astyle"
 PACKAGE_DIR="${TEMP}/redpanda-mingw-${MSYSTEM}-pkg"
-NSIS="/mingw32/bin/makensis"
+# x64 版 makensis 产出的安装引导程序是 pei-x86-64，只能跑在 64 位 Windows 上，
+# 所以 32 位目标必须继续用 x86 版（MSYS2 已下架 mingw-w64-i686-nsis）。
+NSIS="/mingw64/bin/makensis"
+if [[ ${NSIS_ARCH} == x86 ]]; then
+  if [[ -x "/mingw32/bin/makensis" ]]; then
+    NSIS="/mingw32/bin/makensis"
+  else
+    echo "错误：32 位安装包需要 x86 版 makensis：/mingw32/bin/makensis" >&2
+    echo "      MSYS2 已下架 mingw-w64-i686-nsis，请改装 NSIS 官方 x86 发行后重试。" >&2
+    exit 1
+  fi
+fi
 SOURCE_DIR="$(pwd)"
 ASSETS_DIR="${SOURCE_DIR}/assets"
 _7Z="/mingw64/bin/7z"
@@ -144,8 +155,8 @@ function fn_print_progress() {
 if [[ ${CHECK_DEPS} -eq 1 ]]; then
   deps=(
     mingw-w64-x86_64-{cmake,7zip,gcc}
-    # always use x86 NSIS to display error message of mismatched architecture
-    mingw-w64-i686-nsis
+    # 64 位目标用 x86_64 版即可；32 位目标仍需 x86 版 makensis（见上面的 NSIS 选择）
+    mingw-w64-x86_64-nsis
     git
   )
 

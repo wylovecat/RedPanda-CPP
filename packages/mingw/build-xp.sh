@@ -113,8 +113,19 @@ done
 BUILD_DIR="${TEMP}/redpanda-xp-${PROFILE}-build"
 ASTYLE_BUILD_DIR="${BUILD_DIR}/astyle"
 PACKAGE_DIR="${TEMP}/redpanda-xp-${PROFILE}-pkg"
-# mingw-w64-i686-nsis 已从 MSYS2 仓库下架，改用 x86_64 版 makensis。
+# x64 版 makensis 产出的安装引导程序是 pei-x86-64，只能跑在 64 位 Windows 上，
+# 因此 32 位 profile 必须继续用 x86 版。MSYS2 已下架 mingw-w64-i686-nsis，
+# 需要 x86 版请自行安装 NSIS 官方发行并把 makensis 放到 /mingw32/bin。
 NSIS="/mingw64/bin/makensis"
+if [[ ${NSIS_ARCH} == x86 ]]; then
+  if [[ -x "/mingw32/bin/makensis" ]]; then
+    NSIS="/mingw32/bin/makensis"
+  else
+    echo "错误：32 位安装包（${PROFILE}）需要 x86 版 makensis：/mingw32/bin/makensis" >&2
+    echo "      MSYS2 已下架 mingw-w64-i686-nsis，请改装 NSIS 官方 x86 发行后重试。" >&2
+    exit 1
+  fi
+fi
 _7Z="/mingw64/bin/7z"
 CMAKE="/mingw64/bin/cmake"
 NINJA="/mingw64/bin/ninja"
