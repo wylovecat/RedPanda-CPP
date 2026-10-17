@@ -71,6 +71,14 @@ public:
     bool includedHeaderFileOnlyParseOnce() const;
     void setIncludedHeaderFileOnlyParseOnce(bool newIncludedHeaderFileOnlyParseOnce);
 
+    // 省内存：系统头文件不参与预处理与符号建模（代价是 std 补全失效）。默认关闭。
+    bool skipSystemHeaderParsing() const;
+    void setSkipSystemHeaderParsing(bool newSkipSystemHeaderParsing);
+
+    // 超过该行数的文件不做符号建模；0 表示不限制。默认 0（不限制）。
+    int maxLinesToParse() const;
+    void setMaxLinesToParse(int newMaxLinesToParse);
+
 private:
     int mWidthInColumns;
     int mHeightInLines;
@@ -88,6 +96,8 @@ private:
     bool mClearWhenEditorHidden;
     bool mShareParser;
     bool mIncludedHeaderFileOnlyParseOnce;
+    bool mSkipSystemHeaderParsing;
+    int mMaxLinesToParse;
     // _Base interface
 protected:
     void doSave() override;

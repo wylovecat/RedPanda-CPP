@@ -53,6 +53,8 @@ void EditorCodeCompletionWidget::doLoad()
     ui->chkHideSymbolsStartWithUnderline->setChecked(pSettings->codeCompletion().hideSymbolsStartsWithUnderLine());
 
     ui->chkEditorShareCodeParser->setChecked(pSettings->codeCompletion().shareParser());
+    ui->chkSkipSystemHeaderParsing->setChecked(pSettings->codeCompletion().skipSystemHeaderParsing());
+    ui->spinMaxLinesToParse->setValue(pSettings->codeCompletion().maxLinesToParse());
     ui->spinMinCharRequired->setValue(pSettings->codeCompletion().minCharRequired());
 }
 
@@ -77,6 +79,8 @@ void EditorCodeCompletionWidget::doSave()
     pSettings->codeCompletion().setHideSymbolsStartsWithUnderLine(ui->chkHideSymbolsStartWithUnderline->isChecked());
 
     pSettings->codeCompletion().setShareParser(ui->chkEditorShareCodeParser->isChecked());
+    pSettings->codeCompletion().setSkipSystemHeaderParsing(ui->chkSkipSystemHeaderParsing->isChecked());
+    pSettings->codeCompletion().setMaxLinesToParse(ui->spinMaxLinesToParse->value());
 
     pSettings->codeCompletion().save();
 }

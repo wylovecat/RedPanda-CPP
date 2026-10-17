@@ -2956,6 +2956,10 @@ void Editor::reparse()
     Q_ASSERT(syntaxer()->language() == QSynedit::ProgrammingLanguage::CPP);
     if (!mParser->enabled())
         return;
+    // 省内存：超大文件不建符号表（代价是该文件没有补全）；0 表示不限制。
+    const int maxLinesToParse = mCodeCompletionSettings ? mCodeCompletionSettings->maxLinesToParse() : 0;
+    if (maxLinesToParse > 0 && lineCount() > maxLinesToParse)
+        return;
 //    qDebug()<<"reparse "<<mFilename;
     //mParser->setEnabled(mCodeCompletionSettings->enabled());
     CppParser::parseFileNonBlocking(mParser,mFilename, inProject(), mContextFile);

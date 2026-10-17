@@ -4659,7 +4659,9 @@ void CppParser::internalParse(const QString &fileName)
     });
     //timer.start();
     // Let the preprocessor augment the include records
-    mPreprocessor.setScanOptions(true, true);
+    // 第一参数是"是否读入并展开系统头文件"：省内存开关打开时跳过，
+    // 一个 bits/stdc++.h 会递归拉进 330 多个头，实测约占 100 MB。
+    mPreprocessor.setScanOptions(!mSkipSystemHeaderParsing, true);
     mPreprocessor.preprocess(fileName);
 
     QStringList preprocessResult = mPreprocessor.result();

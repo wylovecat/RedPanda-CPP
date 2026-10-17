@@ -2796,6 +2796,18 @@ This writes to the teaching site and the teacher will see it.</source>
 <context>
     <name>EditorCodeCompletionWidget</name>
     <message>
+        <source>Do not parse system headers (saves memory, disables std completion)</source>
+        <translation>不分析系统头文件（省内存，代价是标准库补全失效）</translation>
+    </message>
+    <message>
+        <source>Skip symbol parsing for files longer than</source>
+        <translation>超过以下行数的文件不做符号分析</translation>
+    </message>
+    <message>
+        <source> lines (0 = no limit)</source>
+        <translation> 行（0 表示不限制）</translation>
+    </message>
+    <message>
         <location filename="../src/settingsdialog/editorcodecompletionwidget.ui" line="+14"/>
         <source>Form</source>
         <translation>表单</translation>

@@ -82,6 +82,26 @@ void CodeCompletionSettings::setIncludedHeaderFileOnlyParseOnce(bool newIncluded
     mIncludedHeaderFileOnlyParseOnce = newIncludedHeaderFileOnlyParseOnce;
 }
 
+bool CodeCompletionSettings::skipSystemHeaderParsing() const
+{
+    return mSkipSystemHeaderParsing;
+}
+
+void CodeCompletionSettings::setSkipSystemHeaderParsing(bool newSkipSystemHeaderParsing)
+{
+    mSkipSystemHeaderParsing = newSkipSystemHeaderParsing;
+}
+
+int CodeCompletionSettings::maxLinesToParse() const
+{
+    return mMaxLinesToParse;
+}
+
+void CodeCompletionSettings::setMaxLinesToParse(int newMaxLinesToParse)
+{
+    mMaxLinesToParse = newMaxLinesToParse;
+}
+
 bool CodeCompletionSettings::hideSymbolsStartsWithUnderLine() const
 {
     return mHideSymbolsStartsWithUnderLine;
@@ -200,6 +220,8 @@ void CodeCompletionSettings::doSave()
     saveValue("hide_symbols_start_with_underline", mHideSymbolsStartsWithUnderLine);
     saveValue("share_parser",mShareParser);
     saveValue("included_header_file_only_parse_once",mIncludedHeaderFileOnlyParseOnce);
+    saveValue("skip_system_header_parsing",mSkipSystemHeaderParsing);
+    saveValue("max_lines_to_parse",mMaxLinesToParse);
 }
 
 
@@ -220,6 +242,9 @@ void CodeCompletionSettings::doLoad()
     mHideSymbolsStartsWithTwoUnderLine = boolValue("hide_symbols_start_with_two_underline", true);
     mHideSymbolsStartsWithUnderLine = boolValue("hide_symbols_start_with_underline", true);
     mIncludedHeaderFileOnlyParseOnce = boolValue("included_header_file_only_parse_once", false);
+    // 两条省内存开关都默认关闭：不改变现有行为
+    mSkipSystemHeaderParsing = boolValue("skip_system_header_parsing", false);
+    mMaxLinesToParse = intValue("max_lines_to_parse", 0);
 
     bool shouldShare= true;
     mShareParser = boolValue("share_parser",shouldShare);

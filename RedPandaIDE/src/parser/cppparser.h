@@ -48,6 +48,11 @@ public:
     ~CppParser();
 
     void setFileOnlyIncludeOnce(bool includeOnce);
+
+    // 省内存：为 true 时系统头文件既不读入也不建模（std 补全随之失效）。
+    void setSkipSystemHeaderParsing(bool skip) { mSkipSystemHeaderParsing = skip; }
+    bool skipSystemHeaderParsing() const { return mSkipSystemHeaderParsing; }
+
     void addHardDefineByLine(const QString& line);
     void addProjectFile(const QString &fileName, bool needScan);
     void addIncludePath(const QString& value);
@@ -734,6 +739,7 @@ private:
     QString mSerialId;
     int mUniqId;
     bool mEnabled;
+    bool mSkipSystemHeaderParsing = false;
     int mIndex;
     bool mIsHeader;
     bool mSharedByFiles;

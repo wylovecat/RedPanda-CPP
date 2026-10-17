@@ -29,6 +29,7 @@ void resetCppParser(std::shared_ptr<CppParser> parser, int compilerSetIndex)
     parser->resetParser();
     parser->setEnabled(true);
     parser->setFileOnlyIncludeOnce(pSettings->codeCompletion().includedHeaderFileOnlyParseOnce());
+    parser->setSkipSystemHeaderParsing(pSettings->codeCompletion().skipSystemHeaderParsing());
 
     // Set options depending on the current compiler set
     if (compilerSetIndex<0) {
