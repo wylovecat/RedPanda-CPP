@@ -126,6 +126,19 @@ Section "$(SectionMainName)" SectionMain
   File "NEWS.md"
   File "README.md"
   File "qt.conf"
+  !ifdef HAVE_SHARED_QT
+    ; Shared-Qt layout (MSVC builds deployed with windeployqt): Qt and MSVC
+    ; runtime DLLs live next to the exe, plugins keep their own folders.
+    File "*.dll"
+    File /nonfatal /r "platforms"
+    File /nonfatal /r "styles"
+    File /nonfatal /r "tls"
+    File /nonfatal /r "imageformats"
+    File /nonfatal /r "iconengines"
+    File /nonfatal /r "generic"
+    File /nonfatal /r "networkinformation"
+    File /nonfatal /r "translations"
+  !endif
   !ifdef HAVE_OPENCONSOLE
     File "OpenConsole.exe"
   !endif
