@@ -53,9 +53,6 @@ public:
     bool showCodeIns() const;
     void setShowCodeIns(bool newShowCodeIns);
 
-    bool clearWhenEditorHidden();
-    void setClearWhenEditorHidden(bool newClearWhenEditorHidden);
-
     int minCharRequired() const;
     void setMinCharRequired(int newMinCharRequired);
 
@@ -68,9 +65,6 @@ public:
     bool shareParser() const;
     void setShareParser(bool newShareParser);
 
-    bool includedHeaderFileOnlyParseOnce() const;
-    void setIncludedHeaderFileOnlyParseOnce(bool newIncludedHeaderFileOnlyParseOnce);
-
     // 省内存：系统头文件不参与预处理与符号建模（代价是 std 补全失效）。默认关闭。
     bool skipSystemHeaderParsing() const;
     void setSkipSystemHeaderParsing(bool newSkipSystemHeaderParsing);
@@ -79,7 +73,7 @@ public:
     int maxLinesToParse() const;
     void setMaxLinesToParse(int newMaxLinesToParse);
 
-private:
+  private:
     int mWidthInColumns;
     int mHeightInLines;
     bool mEnabled;
@@ -93,12 +87,10 @@ private:
     int mMinCharRequired;
     bool mHideSymbolsStartsWithTwoUnderLine;
     bool mHideSymbolsStartsWithUnderLine;
-    bool mClearWhenEditorHidden;
-    bool mShareParser;
-    bool mIncludedHeaderFileOnlyParseOnce;
-    bool mSkipSystemHeaderParsing;
-    int mMaxLinesToParse;
-    // _Base interface
+     bool mShareParser;
+     bool mSkipSystemHeaderParsing;
+     int mMaxLinesToParse;
+     // _Base interface
 protected:
     void doSave() override;
     void doLoad() override;

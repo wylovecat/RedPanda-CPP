@@ -32,16 +32,6 @@ void CodeCompletionSettings::setShowCodeIns(bool newShowCodeIns)
     mShowCodeIns = newShowCodeIns;
 }
 
-bool CodeCompletionSettings::clearWhenEditorHidden()
-{
-    return mClearWhenEditorHidden;
-}
-
-void CodeCompletionSettings::setClearWhenEditorHidden(bool newClearWhenEditorHidden)
-{
-    mClearWhenEditorHidden = newClearWhenEditorHidden;
-}
-
 int CodeCompletionSettings::minCharRequired() const
 {
     return mMinCharRequired;
@@ -72,19 +62,9 @@ void CodeCompletionSettings::setShareParser(bool newShareParser)
     mShareParser = newShareParser;
 }
 
-bool CodeCompletionSettings::includedHeaderFileOnlyParseOnce() const
-{
-    return mIncludedHeaderFileOnlyParseOnce;
-}
-
-void CodeCompletionSettings::setIncludedHeaderFileOnlyParseOnce(bool newIncludedHeaderFileOnlyParseOnce)
-{
-    mIncludedHeaderFileOnlyParseOnce = newIncludedHeaderFileOnlyParseOnce;
-}
-
-bool CodeCompletionSettings::skipSystemHeaderParsing() const
-{
-    return mSkipSystemHeaderParsing;
+ bool CodeCompletionSettings::skipSystemHeaderParsing() const
+ {
+     return mSkipSystemHeaderParsing;
 }
 
 void CodeCompletionSettings::setSkipSystemHeaderParsing(bool newSkipSystemHeaderParsing)
@@ -98,11 +78,11 @@ int CodeCompletionSettings::maxLinesToParse() const
 }
 
 void CodeCompletionSettings::setMaxLinesToParse(int newMaxLinesToParse)
-{
-    mMaxLinesToParse = newMaxLinesToParse;
-}
-
-bool CodeCompletionSettings::hideSymbolsStartsWithUnderLine() const
+ {
+     mMaxLinesToParse = newMaxLinesToParse;
+ }
+ 
+ bool CodeCompletionSettings::hideSymbolsStartsWithUnderLine() const
 {
     return mHideSymbolsStartsWithUnderLine;
 }
@@ -214,15 +194,13 @@ void CodeCompletionSettings::doSave()
     saveValue("ignore_case",mIgnoreCase);
     saveValue("append_func",mAppendFunc);
     saveValue("show_code_ins",mShowCodeIns);
-    saveValue("clear_when_editor_hidden",mClearWhenEditorHidden);
     saveValue("min_char_required",mMinCharRequired);
     saveValue("hide_symbols_start_with_two_underline", mHideSymbolsStartsWithTwoUnderLine);
-    saveValue("hide_symbols_start_with_underline", mHideSymbolsStartsWithUnderLine);
-    saveValue("share_parser",mShareParser);
-    saveValue("included_header_file_only_parse_once",mIncludedHeaderFileOnlyParseOnce);
-    saveValue("skip_system_header_parsing",mSkipSystemHeaderParsing);
-    saveValue("max_lines_to_parse",mMaxLinesToParse);
-}
+     saveValue("hide_symbols_start_with_underline", mHideSymbolsStartsWithUnderLine);
+     saveValue("share_parser",mShareParser);
+     saveValue("skip_system_header_parsing",mSkipSystemHeaderParsing);
+     saveValue("max_lines_to_parse",mMaxLinesToParse);
+ }
 
 
 void CodeCompletionSettings::doLoad()
@@ -239,14 +217,12 @@ void CodeCompletionSettings::doLoad()
     mAppendFunc = boolValue("append_func",true);
     mShowCodeIns = boolValue("show_code_ins",true);
     mMinCharRequired = intValue("min_char_required",1);
-    mHideSymbolsStartsWithTwoUnderLine = boolValue("hide_symbols_start_with_two_underline", true);
-    mHideSymbolsStartsWithUnderLine = boolValue("hide_symbols_start_with_underline", true);
-    mIncludedHeaderFileOnlyParseOnce = boolValue("included_header_file_only_parse_once", false);
-    // 两条省内存开关都默认关闭：不改变现有行为
-    mSkipSystemHeaderParsing = boolValue("skip_system_header_parsing", false);
-    mMaxLinesToParse = intValue("max_lines_to_parse", 0);
+     mHideSymbolsStartsWithTwoUnderLine = boolValue("hide_symbols_start_with_two_underline", true);
+     mHideSymbolsStartsWithUnderLine = boolValue("hide_symbols_start_with_underline", true);
+     // 两条省内存开关都默认关闭：不改变现有行为
+     mSkipSystemHeaderParsing = boolValue("skip_system_header_parsing", false);
+     mMaxLinesToParse = intValue("max_lines_to_parse", 0);
 
     bool shouldShare= true;
     mShareParser = boolValue("share_parser",shouldShare);
-    mClearWhenEditorHidden = boolValue("clear_when_editor_hidden", true);
 }

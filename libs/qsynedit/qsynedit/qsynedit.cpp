@@ -16,7 +16,10 @@
  */
 #include "qsynedit.h"
 #include "document.h"
+#include "wraplayoutjob.h"
+#include "searcher/regexsearcher.h"
 #include "syntaxer/syntaxer.h"
+#include <QThreadPool>
 #include <QApplication>
 #include <QFontMetrics>
 #include <algorithm>
@@ -46,6 +49,22 @@
 #define UPDATE_VERTICAL_SCROLLBAR_EVENT ((QEvent::Type)(QEvent::User+2))
 
 namespace QSynedit {
+
+// key for preserving the collapsed flag across a fold-block rescan:
+// matches blocks by their kind and (fromLine, toLine) range without string
+// formatting
+struct CodeBlockRangeKey {
+    CodeBlockKind kind;
+    int from;
+    int to;
+};
+
+inline bool operator<(const CodeBlockRangeKey &a, const CodeBlockRangeKey &b)
+{
+    return a.kind < b.kind
+            || (a.kind == b.kind
+                && (a.from < b.from || (a.from == b.from && a.to < b.to)));
+}
 QSynEdit::QSynEdit(QWidget *parent) : QAbstractScrollArea(parent),
     mEditingCount{0},
     mDropped{false},
@@ -58,28 +77,38 @@ QSynEdit::QSynEdit(QWidget *parent) : QAbstractScrollArea(parent),
     mTextHeight = 1;
     mLastKey = 0;
     mLastKeyModifiers = Qt::NoModifier;
-    mModified = false;
     mPaintLock = 0;
     mFontDummy = QFont("monospace",14);
     mFontDummy.setStyleStrategy(QFont::PreferAntialias);
-    mDocument = std::make_shared<Document>(mFontDummy, this);
+    // the document's lifetime is managed by shared_ptr, NOT by QObject
+    // parentship: when several views share it, deleting the first view
+    // must not delete the document out from under the others
+    mDocument = std::make_shared<Document>();
+    mRowIndex.reset(mDocument->count());
 
-    mMouseMoved = false;
     mMouseOrigin = QPoint(0,0);
     mUndoing = false;
     mMergeCaretStatusChangeLock = 0;
 
     connect(mDocument.get(), &Document::changed, this, &QSynEdit::onLinesChanged);
     connect(mDocument.get(), &Document::changing, this, &QSynEdit::onLinesChanging);
-    connect(mDocument.get(), &Document::maxLineWidthChanged,
-            this, &QSynEdit::onMaxLineWidthChanged);
+    connect(mDocument.get(), &Document::contentChanged, this, &QSynEdit::onDocumentContentChanged);
+    connect(mDocument.get(), &Document::undoRedoStateChanged,
+            this, &QSynEdit::updateModifiedStatusForUndoRedo);
+    connect(mDocument.get(), &Document::modifiedChanged,
+            this, &QSynEdit::onDocumentModifiedChanged);
+    connect(mDocument.get(), &Document::syntaxerChanged,
+            this, &QSynEdit::onDocumentSyntaxerChanged);
+    connect(mDocument.get(), &Document::linesReparsed,
+            this, &QSynEdit::onDocumentLinesReparsed);
 
     mGutterWidth = 0;
 
-    mUndoList = std::make_shared<UndoList>();
-    mUndoList->connect(mUndoList.get(), &UndoList::addedUndo, this, &QSynEdit::onUndoAdded);
-    mRedoList = std::make_shared<RedoList>();
-//    mRedoList->connect(mRedoList.get(), &SynEditUndoList::addedUndo, this, &SynEdit::onRedoAdded);
+    // the undo/redo stacks are owned by the (possibly shared) document;
+    // the view keeps pointers to them for convenience
+    mUndoList = mDocument->undoList();
+    mRedoList = mDocument->redoList();
+    connect(mUndoList.get(), &UndoList::addedUndo, this, &QSynEdit::onUndoAdded);
 
     mForegroundColor=palette().color(QPalette::Text);
     mBackgroundColor=palette().color(QPalette::Base);
@@ -98,7 +127,9 @@ QSynEdit::QSynEdit(QWidget *parent) : QAbstractScrollArea(parent),
     mGutter.setRightOffset(21);
     mGutter.connect(&mGutter, &Gutter::changed, this, &QSynEdit::onGutterChanged);
     mGutterWidth = mGutter.realGutterWidth(charWidth());
-    this->setCursor(Qt::CursorShape::IBeamCursor);
+    // the I-beam belongs to the text area (viewport) only; setting it on the
+    // frame would leak it to the scrollbars (they inherit the parent cursor)
+    viewport()->setCursor(Qt::CursorShape::IBeamCursor);
     mInserting = true;
     mLineSpacingFactor = 1.0;
 
@@ -119,9 +150,9 @@ QSynEdit::QSynEdit(QWidget *parent) : QAbstractScrollArea(parent),
     mWantTabs = false;
     mLeftPos = 0;
     mTopPos = 0;
-    mCaretX = 0;
-    mLastCaretColumn = 0;
-    mCaretY = 0;
+    mCaretCh = 0;
+    mLastCaretX = 0;
+    mCaretLine = 0;
     mSelectionBegin.ch = 0;
     mSelectionBegin.line = 0;
     mSelectionEnd = mSelectionBegin;
@@ -140,8 +171,8 @@ QSynEdit::QSynEdit(QWidget *parent) : QAbstractScrollArea(parent),
     mContentImage->setDevicePixelRatio(dpr);
 
     mUseCodeFolding = true;
-    m_blinkTimerId = 0;
-    m_blinkStatus = 0;
+    mBlinkTimerId = 0;
+    mBlinkStatus = 0;
 
     hideCaret();
 
@@ -159,7 +190,8 @@ QSynEdit::QSynEdit(QWidget *parent) : QAbstractScrollArea(parent),
 
     setFont(mFontDummy);
     setScrollBars(ScrollStyle::Both);
-    reparseDocument();
+    // no reparseDocument() here: the document reparses itself on birth,
+    // load and edits
 }
 
 int QSynEdit::lineCount() const
@@ -169,24 +201,498 @@ int QSynEdit::lineCount() const
 
 int QSynEdit::displayLineCount() const
 {
-    return lineToRow(mDocument->count()-1);
+    // O(1): root sum of the row index. Uncomputed lines count as 1
+    // segment until the background layout refines them (lower bound)
+    return mRowIndex.visibleSegCount();
 }
 
-void QSynEdit::setCaretXY(const CharPos &pos)
+int QSynEdit::wrapWidth() const
 {
-    CharPos safePos = ensureCharPosValid(pos);
+    return viewport()->width() - mGutterWidth - 2;
+}
+
+bool QSynEdit::lineVisibleForWrap(int line) const
+{
+    // clamp against the TREE's count, not the document's: mid-batch the
+    // document is already edited but the row index only catches up in the
+    // contentChanged slot
+    if (line <= 0 || line >= mRowIndex.count())
+        return true;
+    return !mRowIndex.isHidden(line);
+}
+
+void QSynEdit::rowToLineSegment(int row, int &line, int &segment) const
+{
+    mRowIndex.lineSegAtVisibleRow(row, line, segment);
+}
+
+int QSynEdit::lineSegmentToRow(int line, int segment) const
+{
+    return mRowIndex.visibleSegsBefore(line) + segment;
+}
+
+int QSynEdit::wrapSegmentCount(int line) const
+{
+    return wrapLayout(line).segmentStartChars.count();
+}
+
+int QSynEdit::wrapSegmentOfChar(int line, int ch) const
+{
+    const WrapLayout &layout = wrapLayout(line);
+    int seg = searchForSegmentIdx(layout.segmentStartChars, mDocument->getLine(line).length(), ch);
+    return std::min(seg, layout.segmentStartChars.count()-1);
+}
+
+int QSynEdit::wrapSegmentEndChar(int line, int segment) const
+{
+    const WrapLayout &layout = wrapLayout(line);
+    if (segment+1 < layout.segmentStartChars.count())
+        return layout.segmentStartChars[segment+1];
+    return mDocument->getLine(line).length();
+}
+
+const WrapLayout &QSynEdit::wrapLayout(int line) const
+{
+    size_t seq = mDocument->getLineSeq(line);
+    auto it = mWrapLayouts.constFind(seq);
+    if (it != mWrapLayouts.constEnd())
+        return it.value();
+    WrapLayout layout = computeWrapLayout(line);
+    auto inserted = mWrapLayouts.insert(seq, layout);
+    mWrapMissingSeqs.remove(seq);
+    // keep the row index's estimate in sync with the exact layout. Guard:
+    // mid-batch this may compute a line the index does not have yet (it is
+    // only synced in the contentChanged slot, which restores such cached
+    // counts for the inserted lines)
+    if (line < mRowIndex.count())
+        mRowIndex.setSegCount(line, layout.segmentStartChars.count());
+    noteLineWidthKnown(seq, layout.totalWidth);
+    return inserted.value();
+}
+
+void QSynEdit::noteLineWidthKnown(size_t seq, int width) const
+{
+    if (mMaxLineWidthSeq == 0) {
+        mMaxLineWidthSeq = seq;
+        mMaxLineWidthMaybeStale = true;
+        noteMaxLineWidthDirty();
+        return;
+    }
+    if (mMaxLineWidthSeq == seq) {
+        auto it = mWrapLayouts.constFind(seq);
+        if (it != mWrapLayouts.constEnd() && it->totalWidth != width)
+            noteMaxLineWidthDirty();
+        return;
+    }
+    auto maxIt = mWrapLayouts.constFind(mMaxLineWidthSeq);
+    if (maxIt == mWrapLayouts.constEnd()) {
+        mMaxLineWidthSeq = seq;
+        mMaxLineWidthMaybeStale = true;
+        noteMaxLineWidthDirty();
+    } else if (maxIt->totalWidth < width) {
+        mMaxLineWidthSeq = seq;
+        noteMaxLineWidthDirty();
+    }
+}
+
+void QSynEdit::charToSegmentCoord(int line, int ch, int &segment, int &x) const
+{
+    const WrapLayout &layout = wrapLayout(line);
+    segment = wrapSegmentOfChar(line, ch);
+    // use the layout's own styled glyph positions: no dependence on the
+    // painter's (possibly base-font) metrics
+    int glyphIdx = mDocument->charToGlyphIndex(line, ch);
+    int absX = (glyphIdx < layout.glyphStartXList.count())
+            ? layout.glyphStartXList[glyphIdx] : layout.totalWidth;
+    x = absX - layout.segmentStartXs[segment];
+}
+
+int QSynEdit::segmentCoordToChar(int line, int segment, int x) const
+{
+    const WrapLayout &layout = wrapLayout(line);
+    segment = minMax(segment, 0, layout.segmentStartChars.count()-1);
+    int absX = x + layout.segmentStartXs[segment];
+    // same styled measurement as the layout, so the caret roundtrip is
+    // exact even before the painter has run
+    int glyphIdx = searchForSegmentIdx(layout.glyphStartXList, layout.totalWidth, absX);
+    return mDocument->glyphStartChar(line, glyphIdx);
+}
+
+bool QSynEdit::advanceLineSegment(int &line, int &segment) const
+{
+    int count = mDocument->count();
+    if (count <= 0)
+        return false;
+    line = minMax(line, 0, count-1);
+    if (lineVisibleForWrap(line)) {
+        segment = minMax(segment, 0, wrapSegmentCount(line)-1);
+        if (segment+1 < wrapSegmentCount(line)) {
+            segment++;
+            return true;
+        }
+    }
+    // skip folded regions whole instead of stepping through them
+    int next = mRowIndex.nextVisibleLine(line);
+    if (next >= 0) {
+        line = next;
+        segment = 0;
+        return true;
+    }
+    // no visible segment below: keep the position at the last visible
+    // segment (a hidden line always has its visible fold start above)
+    while (!lineVisibleForWrap(line))
+        line--;
+    segment = wrapSegmentCount(line)-1;
+    return false;
+}
+
+bool QSynEdit::retreatLineSegment(int &line, int &segment) const
+{
+    int count = mDocument->count();
+    if (count <= 0)
+        return false;
+    line = minMax(line, 0, count-1);
+    if (lineVisibleForWrap(line)) {
+        segment = minMax(segment, 0, wrapSegmentCount(line)-1);
+        if (segment > 0) {
+            segment--;
+            return true;
+        }
+    }
+    // skip folded regions whole instead of stepping through them
+    int prev = mRowIndex.prevVisibleLine(line);
+    if (prev >= 0) {
+        line = prev;
+        segment = wrapSegmentCount(prev)-1;
+        return true;
+    }
+    // no visible segment above: keep the position at the first visible
+    // segment (line 0 is always visible)
+    while (!lineVisibleForWrap(line))
+        line++;
+    segment = 0;
+    return false;
+}
+
+int QSynEdit::windowRowOfLineSegment(int line, int segment) const
+{
+    // walk from the anchor; capped just past the window so positions
+    // outside it need no repaint and the caller can tell which side
+    // they are on from the sign
+    int cap = mLinesInWindow + 2;
+    int l = mTopLine, s = mTopSegment;
+    int row = 0;
+    if (line > l || (line == l && segment > s)) {
+        while ((l != line || s != segment) && row < cap && advanceLineSegment(l, s))
+            row++;
+        if (l != line || s != segment)
+            return cap;  // below the window (or a hidden position)
+        return row;
+    }
+    while ((l != line || s != segment) && row > -cap && retreatLineSegment(l, s))
+        row--;
+    if (l != line || s != segment)
+        return -cap;  // above the window (or a hidden position)
+    return row;
+}
+
+void QSynEdit::deriveAnchorFromTopPos()
+{
+    if (mDocument->count() <= 0 || mTextHeight <= 0 || displayLineCount() <= 0) {
+        mTopLine = 0;
+        mTopSegment = 0;
+        return;
+    }
+    int row = minMax(mTopPos / mTextHeight, 0, displayLineCount()-1);
+    mRowIndex.lineSegAtVisibleRow(row, mTopLine, mTopSegment);
+}
+
+void QSynEdit::recalcTopPosFromAnchor()
+{
+    if (mDocument->count() <= 0 || mTextHeight <= 0) {
+        mTopLine = 0;
+        mTopSegment = 0;
+        mTopPos = 0;
+        return;
+    }
+    mTopLine = minMax(mTopLine, 0, mDocument->count()-1);
+    mTopSegment = minMax(mTopSegment, 0, wrapSegmentCount(mTopLine)-1);
+    // keep the smooth-scroll remainder; everything else is derived
+    int newTopPos = lineSegmentToRow(mTopLine, mTopSegment) * mTextHeight
+            + mTopPos % mTextHeight;
+    int maxTopPos = std::max(maxScrollHeight(), 0);
+    if (newTopPos <= maxTopPos) {
+        mTopPos = newTopPos;
+    } else {
+        // the scroll range shrank (content deleted below the anchor,
+        // window grew, ...): slide up and take the anchor the row index
+        // gives for the clamped offset
+        mTopPos = maxTopPos;
+        deriveAnchorFromTopPos();
+    }
+}
+
+void QSynEdit::adjustTopPosToAnchor()
+{
+    if (mDocument->count() <= 0 || mTextHeight <= 0) {
+        mTopLine = 0;
+        mTopSegment = 0;
+        setTopPos(0);
+        return;
+    }
+    // keep the content at the viewport top stable: preserve the anchor
+    // (clamped into the new mapping's valid range) and re-derive the
+    // pixel offset from it. The sub-pixel remainder is in old-metric
+    // units after a font change: snap to the segment boundary instead
+    // (a mapping rebuild is a visual discontinuity anyway)
+    mTopLine = minMax(mTopLine, 0, mDocument->count()-1);
+    mTopSegment = minMax(mTopSegment, 0, wrapSegmentCount(mTopLine)-1);
+    setTopPos(lineSegmentToRow(mTopLine, mTopSegment) * mTextHeight);
+}
+
+QSynEdit::~QSynEdit()
+{
+    // cancel-and-join: no worker may outlive the view, so no result can
+    // ever be posted to a destroyed view
+    QMutexLocker locker(&mWrapJobState->mutex);
+    mWrapJobState->viewDead = true;
+    while (mWrapJobState->jobsInFlight > 0)
+        mWrapJobState->jobsDone.wait(&mWrapJobState->mutex);
+}
+
+void QSynEdit::scheduleWrapLayoutJob() const
+{
+    if (mWrapAllComputed)
+        return;
+    if (mDocument->count() <= 0) {
+        // nothing to compute: skip the worker thread entirely (also keeps
+        // tests free of event-loop waits)
+        mWrapAllComputed = true;
+        return;
+    }
+    QSet<size_t> pendingSeqs = mWrapMissingSeqs;
+    if (pendingSeqs.isEmpty()) {
+        mWrapAllComputed = true;
+        if (mMaxLineWidthMaybeStale)
+            recomputeMaxLineWidthAndNotify();
+        finalizeMaxLineWidth();
+        return;
+    }
+    qRegisterMetaType<WrapLayoutBatch>();
+    int docContentVersion = mDocument->contentVersion();
+    QMutexLocker locker(&mWrapJobState->mutex);
+    // deduplicate only a job started for the SAME document state: a job
+    // scheduled before a content change aborts early on its own (see the
+    // inUpdate/contentVersion check in WrapLayoutJob::run), so a schedule
+    // after the change must not be lost
+    if (mWrapJobState->latestGeneration == mWrapGeneration
+            && mWrapJobState->latestContentVersion == docContentVersion
+            && mWrapJobState->jobsInFlight > 0)
+        return;
+    mWrapJobState->latestGeneration = mWrapGeneration;
+    mWrapJobState->latestContentVersion = docContentVersion;
+    mWrapJobState->jobsInFlight++;
+    WrapLayoutJob *job = new WrapLayoutJob(
+                mDocument, mWrapGeneration, mWrapContentVersion,
+                // clone of the view's syntaxer with the scheme's attribute
+                // styles (they affect glyph widths)
+                mSyntaxer->createInstance(),
+                font(), mGlyphCalculator, wrapWidth(),
+                mOptions.testFlag(EditorOption::WordWrap), mWrapJobState, pendingSeqs);
+    connect(job, &WrapLayoutJob::layoutsReady,
+            this, &QSynEdit::onWrapLayoutBatch, Qt::QueuedConnection);
+    QThreadPool::globalInstance()->start(job);
+}
+
+void QSynEdit::onWrapLayoutBatch(const WrapLayoutBatch &batch)
+{
+    // the view is the only writer of the layout cache: every validity
+    // check is applied here, so a stale batch can never corrupt it
+    if (batch.generation != mWrapGeneration || batch.document != mDocument)
+        return;
+    if (batch.aborted) {
+        // the job quit early because the content changed mid-computation:
+        // it delivered nothing, so restart the sweep with fresh inputs
+        // (otherwise nobody would — the finished-batch reschedule is the
+        // only other trigger)
+        scheduleWrapLayoutJob();
+        return;
+    }
+    for (auto it = batch.layouts.constBegin(); it != batch.layouts.constEnd(); ++it) {
+        size_t seq = it.key();
+        auto dirty = mWrapDirtySeqs.constFind(seq);
+        if (dirty != mWrapDirtySeqs.constEnd() && dirty.value() >= batch.contentVersion)
+            continue;  // the line was edited after the job started: stale
+        if (!mWrapLayouts.contains(seq)) {
+            mWrapLayouts.insert(seq, it.value());
+            noteLineWidthKnown(seq, it->totalWidth);
+        }
+        mWrapMissingSeqs.remove(seq);
+        if (dirty != mWrapDirtySeqs.constEnd())
+            mWrapDirtySeqs.erase(dirty);
+        // point-update the row index with the refined segment count; the
+        // line index the worker recorded is validated against the seq
+        // (lines may have shifted since the batch was computed)
+        int line = batch.lines.value(seq, -1);
+        if (line >= 0 && line < mDocument->count()
+                && mDocument->getLineSeq(line) == seq)
+            mRowIndex.setSegCount(line, it->segmentStartChars.count());
+    }
+    // the tree was point-updated above: recompute mTopPos from the
+    // unchanged anchor. The painted content is provably identical (the
+    // anchor still resolves to the same row and the sub-pixel offset is
+    // kept), so no repaint is needed — only the scrollbar value/range move
+    if (mTextHeight > 0 && mDocument->count() > 0) {
+        int newTopPos = lineSegmentToRow(mTopLine, mTopSegment) * mTextHeight
+                + mTopPos % mTextHeight;
+        // refinement only grows segment counts, so with a stable anchor
+        // this can never exceed the scroll range (wordwrap plan doc)
+        Q_ASSERT(newTopPos <= std::max(maxScrollHeight(), 0));
+        mTopPos = newTopPos;
+    }
+    if (batch.finished) {
+        // drop dirty entries of lines that no longer exist (their content
+        // can never be recomputed, e.g. edits followed by a wholesale
+        // reload or by deleting the edited lines)
+        for (auto it = mWrapDirtySeqs.begin(); it != mWrapDirtySeqs.end();) {
+            if (!mDocument->findLineBySeq(it.key()))
+                it = mWrapDirtySeqs.erase(it);
+            else
+                ++it;
+        }
+        mWrapAllComputed = mWrapMissingSeqs.isEmpty();
+        updateVScrollbar();
+        if (!mWrapAllComputed) {
+            scheduleWrapLayoutJob();
+        } else {
+            if (mMaxLineWidthMaybeStale)
+                recomputeMaxLineWidthAndNotify();
+            finalizeMaxLineWidth();
+        }
+    } else {
+        updateVScrollbar();
+    }
+}
+
+static bool isWrapBreakableGlyph(const QString &glyph)
+{
+    if (glyph.isEmpty())
+        return false;
+    QChar ch = glyph[0];
+    // underscore is a word constituent (foo_bar), NOT a break opportunity
+    return ch == '\t' || ch == ' ' || (ch.isPunct() && ch != '_');
+}
+
+WrapLayout QSynEdit::computeWrapLayout(int line) const
+{
+    return computeWrapLayoutForLine(
+                mDocument, line, mSyntaxer.get(), mGlyphCalculator, font(), wrapWidth(),
+                mOptions.testFlag(EditorOption::WordWrap));
+}
+
+static void startParseLineForDocument(Syntaxer *syntaxer, const PDocument &document, int line, const QString &text)
+{
+    if (line == 0)
+        syntaxer->resetState();
+    else
+        syntaxer->setState(document->getSyntaxState(line-1));
+    syntaxer->setLine(line, text, document->getLineSeq(line));
+}
+
+WrapLayout computeWrapLayoutForLine(const PDocument &document, int line,
+                                    Syntaxer *syntaxer,
+                                    const GlyphCalculator &glyphCalculator,
+                                    const QFont &baseFont, int wrapWidth,
+                                    bool wordWrap)
+{
+    WrapLayout result;
+    result.segmentStartChars.append(0);
+    result.segmentStartXs.append(0);
+    QString text = document->getLine(line);
+    if (text.isEmpty())
+        return result;
+    // NOTE: a non-positive wrapWidth (widget not sized yet at load time)
+    // must NOT skip the glyph position computation: glyph x positions are
+    // width-independent and the painter always needs them. With no valid
+    // width the segment structure is just the single-segment estimate;
+    // a later resize re-invalidates when word wrap is on.
+    // snapshot-consistent with the parsed text: if the line was edited in
+    // between, the list is computed for the text we parse, not the newer one
+    QList<int> glyphStartCharList = document->getGlyphStartCharList(line, text);
+    // exact per-token styled measurement (same font logic as the painter):
+    // every layout is exact, there is no base-font estimate path
+    startParseLineForDocument(syntaxer, document, line, text);
+    int x = 0;          // absolute x in the line's glyph space
+    int segStart = 0;   // current segment's start char
+    int segStartX = 0;  // current segment's absolute start x
+    int breakChar = -1;  // preferred break point (char after a breakable glyph)
+    int breakX = 0;
+    while (!syntaxer->eol()) {
+        QString token = syntaxer->getToken();
+        if (token.isEmpty()) {
+            syntaxer->next();
+            continue;
+        }
+        int tokenStart = syntaxer->getTokenPos();
+        int tokenEnd = tokenStart + token.length();
+        QFont tokenFont = baseFont;
+        if (PTokenAttribute attr = syntaxer->getTokenAttribute()) {
+            FontStyles style = attr->styles();
+            tokenFont.setBold(style & FontStyle::fsBold);
+            tokenFont.setItalic(style & FontStyle::fsItalic);
+            tokenFont.setStrikeOut(style & FontStyle::fsStrikeOut);
+            tokenFont.setUnderline(style & FontStyle::fsUnderline);
+        }
+        QFontMetrics fm(tokenFont);
+        int startGlyph = searchForSegmentIdx(glyphStartCharList, text.length(), tokenStart);
+        int endGlyph = searchForSegmentIdx(glyphStartCharList, text.length(), tokenEnd);
+        for (int i=startGlyph;i<endGlyph;i++) {
+            int glyphEnd = (i+1<glyphStartCharList.count()) ? glyphStartCharList[i+1] : text.length();
+            QString glyph = text.mid(glyphStartCharList[i], glyphEnd-glyphStartCharList[i]);
+            result.glyphStartXList.append(x);
+            int gw = glyphCalculator.glyphWidth(glyph, x, fm, glyphCalculator.forceMonospace());
+            if (wordWrap && wrapWidth > 0 && x - segStartX + gw > wrapWidth && x - segStartX > 0) {
+                int newStart, newX;
+                if (breakChar > segStart) {
+                    newStart = breakChar;
+                    newX = breakX;
+                } else {
+                    newStart = glyphStartCharList[i];
+                    newX = x;
+                }
+                result.segmentStartChars.append(newStart);
+                result.segmentStartXs.append(newX);
+                segStart = newStart;
+                segStartX = newX;
+                breakChar = -1;
+            }
+            x += gw;
+            if (isWrapBreakableGlyph(glyph)) {
+                breakChar = glyphEnd;
+                breakX = x;
+            }
+        }
+        syntaxer->next();
+    }
+    result.totalWidth = x;
+    return result;
+}
+
+void QSynEdit::setCaretPos(const CharPos &pos)
+{
+    CharPos safePos = ensureCaretPosValid(pos);
     beginInternalChanges();
     internalSetSelBegin(safePos);
-    internalSetCaretXY(safePos, true);
+    internalSetCaretPos(safePos, true);
     endInternalChanges();
 }
 
-void QSynEdit::setCaretXYCentered(const CharPos &pos)
+void QSynEdit::setCaretPosCentered(const CharPos &pos)
 {
-    CharPos safePos = ensureCharPosValid(pos);
+    CharPos safePos = ensureCaretPosValid(pos);
     beginInternalChanges();
     internalSetSelBegin(safePos);
-    internalSetCaretXY(safePos, false);
+    internalSetCaretPos(safePos, false);
     ensureCaretVisible(true); // but here after block has been set
     endInternalChanges();
 }
@@ -199,18 +705,6 @@ void QSynEdit::uncollapseAroundLine(int line)
           uncollapse(fold);
       else
           break;
-    }
-}
-
-void QSynEdit::uncollapseAroundLines(int startLine, int count)
-{
-    int endLine = startLine+count-1;
-    foreach(const PCodeBlock &pFold, mCodeBlocks) {
-        if (pFold->fromLine <= startLine
-                && startLine <= pFold->toLine
-                && pFold->toLine <= endLine
-                && endLine <= pFold->toLine)
-            uncollapse(pFold);
     }
 }
 
@@ -247,7 +741,9 @@ bool QSynEdit::canRedo() const
 
 int QSynEdit::maxScrollWidth() const
 {
-    int maxWidth = mDocument->maxLineWidth();
+    if (mOptions.testFlag(EditorOption::WordWrap))
+        return 0;
+    int maxWidth = maxLineWidth();
     if (maxWidth < 0)
         return -1;
     if (useCodeFolding())
@@ -258,28 +754,28 @@ int QSynEdit::maxScrollWidth() const
         return std::max(maxWidth-viewWidth()+mCharWidth, 0);
 }
 
-bool QSynEdit::getTokenAttriAtRowCol(const CharPos &pos, QString &token, PTokenAttribute &attri) const
+bool QSynEdit::getTokenAttr(const CharPos &pos, QString &token, PTokenAttribute &attr, TokenType *tokenType) const
 {
     int tmpStart;
     PSyntaxState syntaxState;
-    return getTokenAttriAtRowCol(pos, token, tmpStart, attri,syntaxState);
+    return getTokenAttr(pos, token, tmpStart, attr, syntaxState, tokenType);
 }
 
-bool QSynEdit::getTokenAttriAtRowCol(
+bool QSynEdit::getTokenAttr(
         const CharPos &pos, QString &token,
-        PTokenAttribute &attri, PSyntaxState &syntaxState) const
+        PTokenAttribute &attr, PSyntaxState &syntaxState, TokenType *tokenType) const
 {
     int start;
-    return getTokenAttriAtRowCol(pos, token, start, attri, syntaxState);
+    return getTokenAttr(pos, token, start, attr, syntaxState, tokenType);
 }
 
-bool QSynEdit::getTokenAttriAtRowCol(const CharPos &pos, QString &token, int &start, PTokenAttribute &attri) const
+bool QSynEdit::getTokenAttr(const CharPos &pos, QString &token, int &start, PTokenAttribute &attr, TokenType *tokenType) const
 {
     PSyntaxState syntaxState;
-    return getTokenAttriAtRowCol(pos, token, start, attri, syntaxState);
+    return getTokenAttr(pos, token, start, attr, syntaxState, tokenType);
 }
 
-bool QSynEdit::getTokenAttriAtRowCol(const CharPos &pos, QString &token, int &start, PTokenAttribute &attri, PSyntaxState &syntaxState) const
+bool QSynEdit::getTokenAttr(const CharPos &pos, QString &token, int &start, PTokenAttribute &attr, PSyntaxState &syntaxState, TokenType *tokenType) const
 {
     int chIdx, lineIdx, endPos;
     QString lineText;
@@ -288,7 +784,10 @@ bool QSynEdit::getTokenAttriAtRowCol(const CharPos &pos, QString &token, int &st
         lineText = mDocument->getLine(lineIdx);
         chIdx = pos.ch;
         if ((chIdx >= 0) && (chIdx < lineText.length())) {
-            PSyntaxer syntaxer = mSyntaxer->createInstance();
+            // clone from the document's syntaxer (created under the document
+            // lock): this function is also called from the compiler thread
+            // via the WORDXY macro, so it must not touch the view's mSyntaxer
+            PSyntaxer syntaxer = mDocument->createSyntaxerInstance();
             startParseLine(syntaxer.get(), lineIdx, lineText);
             while (!syntaxer->eol()) {
                 start = syntaxer->getTokenPos();
@@ -296,7 +795,9 @@ bool QSynEdit::getTokenAttriAtRowCol(const CharPos &pos, QString &token, int &st
                 syntaxState = syntaxer->getState();
                 endPos = start + token.length();
                 if ((chIdx >= start) && (chIdx < endPos)) {
-                    attri = syntaxer->getTokenAttribute();
+                    attr = syntaxer->getTokenAttribute();
+                    if (tokenType)
+                        *tokenType = syntaxer->getTokenType();
                     return true;
                 }
                 syntaxer->next();
@@ -304,39 +805,8 @@ bool QSynEdit::getTokenAttriAtRowCol(const CharPos &pos, QString &token, int &st
         }
     }
     token = "";
-    attri = PTokenAttribute();
+    attr = PTokenAttribute();
     return false;
-}
-
-void QSynEdit::getTokenAttriList(int line, QStringList &lstToken, QList<int> &lstPos, QList<PTokenAttribute> lstAttri) const
-{
-    Q_ASSERT((line >= 0) && (line < mDocument->count()));
-    lstToken.clear();
-    lstPos.clear();
-    lstAttri.clear();
-    PSyntaxer syntaxer = mSyntaxer->createInstance();
-    startParseLine(syntaxer.get(), line);
-    while (!syntaxer->eol()) {
-        lstPos.append(syntaxer->getTokenPos());
-        lstToken.append(syntaxer->getToken());
-        lstAttri.append(syntaxer->getTokenAttribute());
-        syntaxer->next();
-    }
-}
-
-QSet<int> QSynEdit::getTokenBorders(int line) const
-{
-    Q_ASSERT((line >= 0) && (line < mDocument->count()));
-    QSet<int> result;
-    result.insert(0);
-    result.insert(mDocument->getLine(line).length());
-    PSyntaxer syntaxer = mSyntaxer->createInstance();
-    startParseLine(syntaxer.get(), line);
-    while (!syntaxer->eol()) {
-        result.insert(syntaxer->getTokenPos());
-        syntaxer->next();
-    }
-    return result;
 }
 
 void QSynEdit::addGroupUndoBreak()
@@ -353,7 +823,7 @@ void QSynEdit::addChangeToUndo(ChangeReason reason, const CharPos &start, const 
 
 void QSynEdit::addCaretToUndo()
 {
-    CharPos p=caretXY();
+    CharPos p=caretPos();
     addChangeToUndo(ChangeReason::Caret,p,p,QStringList(), mActiveSelectionMode);
 }
 
@@ -372,11 +842,29 @@ void QSynEdit::addSelectionToUndo()
                          mSelectionEnd,QStringList(),mActiveSelectionMode);
 }
 
-void QSynEdit::replaceAll(const QString &text)
+void QSynEdit::replaceContent(const QString &newContent)
 {
-    addSelectionToUndo();
-    selectAll();
-    setSelText(text);
+    if (mReadOnly)
+        return;
+    int oldTopLine = mTopLine;
+    int oldTopSegment = mTopSegment;
+    CharPos oldCaret = caretPos();
+    QString oldContent = text();
+
+    beginEditing();
+    auto action = finally([this] {
+        endEditing();
+    });
+    EditorOptions oldOptions = mOptions;
+    EditorOptions newOptions = oldOptions;
+    newOptions.setFlag(EditorOption::AutoIndent, false);
+    setOptions(newOptions);
+    mDocument->replaceContent(newContent);
+    addChangeToUndo(ChangeReason::ReplaceContent,
+                    fileBegin(), fileBegin(), {oldContent}, SelectionMode::Normal);
+    setCaretPos(ensureCharPosValid(oldCaret));
+    setTopLineSegment(oldTopLine, oldTopSegment);
+    setOptions(oldOptions);
 }
 
 void QSynEdit::doTrimTrailingSpaces()
@@ -393,11 +881,11 @@ void QSynEdit::doTrimTrailingSpaces()
                 QString newLine = trimRight(oldLine);
                 if (newLine.isEmpty())
                     continue;
-                QString deleted = oldLine.mid(oldLine.length(),newLine.length()-oldLine.length());
+                QString deleted = oldLine.mid(newLine.length());
                 properSetLine(line,newLine,false);
                 addChangeToUndo(ChangeReason::Delete,
-                        CharPos{(int)oldLine.length(), line},
                         CharPos{(int)newLine.length(), line},
+                        CharPos{(int)oldLine.length(), line},
                         QStringList({deleted}),
                         SelectionMode::Normal
                         );
@@ -407,13 +895,13 @@ void QSynEdit::doTrimTrailingSpaces()
 
 CharPos QSynEdit::getMatchingBracket()
 {
-    return getMatchingBracket(caretXY());
+    return getMatchingBracket(caretPos());
 }
 
 CharPos QSynEdit::getMatchingBracket(const CharPos &pos)
 {
-    QChar Brackets[] = {'(', ')', '[', ']', '{', '}', '<', '>'};
-    int nBrackets = sizeof(Brackets) / sizeof(QChar);
+    QChar brackets[] = {'(', ')', '[', ']', '{', '}', '<', '>'};
+    int bracketCount = sizeof(brackets) / sizeof(QChar);
 
     Q_ASSERT(validInDoc(pos));
     if (!validInDoc(pos))
@@ -423,14 +911,14 @@ CharPos QSynEdit::getMatchingBracket(const CharPos &pos)
     // get char at caret
     QChar testCh = charAt(pos);
     // is it one of the recognized brackets?
-    for (int i = 0; i<nBrackets; i++) {
-        if (testCh == Brackets[i]) {
+    for (int i = 0; i<bracketCount; i++) {
+        if (testCh == brackets[i]) {
             // this is the bracket, get the matching one and the direction
-            QChar bracketOpen = Brackets[i];
-            QChar bracketClose = Brackets[i ^ 1]; // 0 -> 1, 1 -> 0, ...
+            QChar bracketOpen = brackets[i];
+            QChar bracketClose = brackets[i ^ 1]; // 0 -> 1, 1 -> 0, ...
             // search for the matching bracket (that is until NumBrackets = 0)
             int bracketsLevel = 1;
-            QString vDummy;
+            QString dummy;
             PTokenAttribute attr;
             CharPos p;
             if (i%2==1) {
@@ -443,7 +931,7 @@ CharPos QSynEdit::getMatchingBracket(const CharPos &pos)
                         if (line == pos.line && syntaxer->getTokenPos() >= pos.ch) {
                             break;
                         }
-                        TokenType tokenType = syntaxer->getTokenAttribute()->tokenType();
+                        TokenType tokenType = syntaxer->getTokenType();
                         if ( tokenType != TokenType::String
                              && tokenType != TokenType::Character
                              && tokenType != TokenType::Comment ) {
@@ -455,13 +943,13 @@ CharPos QSynEdit::getMatchingBracket(const CharPos &pos)
                         }
                         syntaxer->next();
                     }
-                    for (int i=bracketsFound.length()-1;i>=0;i--) {
-                        if (bracketsFound[i] == bracketOpen)
+                    for (int j=bracketsFound.length()-1;j>=0;j--) {
+                        if (bracketsFound[j] == bracketOpen)
                             bracketsLevel++;
-                        else if (bracketsFound[i] == bracketClose) {
+                        else if (bracketsFound[j] == bracketClose) {
                             bracketsLevel--;
                             if (bracketsLevel == 0)
-                                return CharPos{bracketsPos[i], line};
+                                return CharPos{bracketsPos[j], line};
                         }
                     }
                 }
@@ -475,7 +963,7 @@ CharPos QSynEdit::getMatchingBracket(const CharPos &pos)
                 for (int line=pos.line;line<mDocument->count();line++) {
                     syntaxer->setLine(line, mDocument->getLine(line), mDocument->getLineSeq(line));
                     while(!syntaxer->eol()) {
-                        TokenType tokenType = syntaxer->getTokenAttribute()->tokenType();
+                        TokenType tokenType = syntaxer->getTokenType();
                         if (line == pos.line && syntaxer->getTokenPos() <= pos.ch) {
                             goto MOVE_NEXT_2;
                         }
@@ -525,21 +1013,32 @@ bool QSynEdit::validInDoc(int line, int ch) const
         return false;
     if (ch<0)
         return false;
-    return ch<= mDocument->getLine(line).length();
+    return ch <= mDocument->getLine(line).length();
+}
+
+bool QSynEdit::validCaretPos(const CharPos &pos) const
+{
+    if (validInDoc(pos))
+        return true;
+    PCodeBlock block = foldStartAtLine(pos.line);
+    return foldHasHiddenLines(block) && !foldEndLineVisible(block)
+            && pos.ch == getDisplayStringAtLine(pos.line).length();
 }
 
 bool QSynEdit::validGlyphStart(const CharPos &pos) const
 {
+    if (!validInDoc(pos))
+        return validCaretPos(pos);
     return pos.ch == mDocument->charToGlyphStartChar(pos.line, pos.ch);
 
 }
 
 
-bool QSynEdit::getPositionOfMouse(CharPos &aPos) const
+bool QSynEdit::getPositionOfMouse(CharPos &pos) const
 {
     QPoint point = QCursor::pos();
     point = mapFromGlobal(point);
-    return pointToCharLine(point,aPos);
+    return pointToCharLine(point,pos);
 }
 
 bool QSynEdit::getLineOfMouse(int &line) const
@@ -549,7 +1048,7 @@ bool QSynEdit::getLineOfMouse(int &line) const
     return pointToLine(point,line);
 }
 
-bool QSynEdit::pointToCharLine(const QPoint &point, CharPos &coord) const
+bool QSynEdit::pointToCharLine(const QPoint &point, CharPos &pos) const
 {
     // Make sure it fits within the SynEdit bounds (and on the gutter)
     if ((point.x() < gutterWidth() + clientLeft())
@@ -559,7 +1058,7 @@ bool QSynEdit::pointToCharLine(const QPoint &point, CharPos &coord) const
         return false;
     }
 
-    coord = displayToBufferPos(pixelsToGlyphPos(point.x(),point.y()));
+    pos = displayToBufferPos(pixelsToGlyphPos(point.x(),point.y()));
     return true;
 }
 
@@ -598,115 +1097,129 @@ void QSynEdit::invalidateGutterLines(int startLine, int endLine)
         // find the visible lines first
         if (endLine < startLine)
             std::swap(endLine, startLine);
-        int firstRow = lineToRow(startLine);
+        int firstRow = windowRowOfLineSegment(startLine, 0);
         int endRow;
         if (endLine <= mDocument->count())
-            endRow = lineToRow(endLine-1);
+            endRow = windowRowOfLineSegment(endLine-1, wrapSegmentCount(endLine-1)-1);
         else
-            endRow = mDocument->count() + mLinesInWindow + 2;
+            endRow = mLinesInWindow + 2;
         // any line visible?
-        int firstLineTop = std::max((firstRow-1)*mTextHeight, mTopPos);
-        int lastLineBottom = std::min((endRow)*mTextHeight, mTopPos+clientHeight());
-        rcInval = {0, firstLineTop - mTopPos,
-                   mGutterWidth, lastLineBottom - firstLineTop};
-        invalidateRect(rcInval);
+        int firstLineTop = std::max(firstRow*mTextHeight - (mTopPos % mTextHeight), 0);
+        int lastLineBottom = std::min((endRow+1)*mTextHeight - (mTopPos % mTextHeight), clientHeight());
+        if (lastLineBottom > firstLineTop) {
+            rcInval = {0, firstLineTop,
+                       mGutterWidth, lastLineBottom - firstLineTop};
+            invalidateRect(rcInval);
+        }
     }
 }
 
 /**
  * @brief Convert point on the edit (x,y) to (row,column)
- * @param aX
- * @param aY
+ * @param x
+ * @param y
  * @return
  */
 
-DisplayCoord QSynEdit::pixelsToNearestGlyphPos(int aX, int aY) const
+VisualPos QSynEdit::pixelsToNearestGlyphPos(int x, int y) const
 {
-    int xpos = std::max(0, leftPos() + aX - mGutterWidth - 2);
-    int row = yposToRow(aY);
-    int line = rowToLine(row);
+    int xpos = std::max(0, leftPos() + x - mGutterWidth - 2);
+    int row = yposToRow(y);
+    int line, segment;
+    rowToLineSegment(row, line, segment);
+    int segStartX = mOptions.testFlag(EditorOption::WordWrap) ? wrapLayout(line).segmentStartXs[segment] : 0;
+    xpos += segStartX;
     if (xpos<0) {
         xpos=0;
-    } else if (xpos>mDocument->lineWidth(line)) {
-        xpos=mDocument->lineWidth(line)+1;
+    } else if (xpos>lineWidth(line)) {
+        xpos=lineWidth(line)+1;
     } else {
-        int glyphIndex = mDocument->xposToGlyphIndex(line, xpos);
-        int nextGlyphPos = mDocument->glyphStartPostion(line, glyphIndex+1);
+        int glyphIndex = xposToGlyphIndex(line, xpos);
+        int nextGlyphPos = glyphStartX(line, glyphIndex+1);
         if (nextGlyphPos - xpos < mCharWidth / 2)
             xpos = nextGlyphPos;
         else
-            xpos = mDocument->glyphStartPostion(line, glyphIndex);
+            xpos = glyphStartX(line, glyphIndex);
     }
-    return DisplayCoord{xpos, row};
+    return VisualPos{xpos - segStartX, row * mTextHeight};
 }
 
-DisplayCoord QSynEdit::pixelsToGlyphPos(int aX, int aY) const
+VisualPos QSynEdit::pixelsToGlyphPos(int x, int y) const
 {
-    int xpos = std::max(0, leftPos() + aX - mGutterWidth - 2);
-    int row = yposToRow(aY);
-    int line = rowToLine(row);
+    int xpos = std::max(0, leftPos() + x - mGutterWidth - 2);
+    int row = yposToRow(y);
+    int line, segment;
+    rowToLineSegment(row, line, segment);
+    int segStartX = mOptions.testFlag(EditorOption::WordWrap) ? wrapLayout(line).segmentStartXs[segment] : 0;
+    xpos += segStartX;
     if (xpos<0) {
         xpos=0;
-    } else if (xpos>mDocument->lineWidth(line)) {
-        xpos=mDocument->lineWidth(line)+1;
+    } else if (xpos>lineWidth(line)) {
+        xpos=lineWidth(line)+1;
     } else {
-        int glyphIndex = mDocument->xposToGlyphIndex(line, xpos);
-        xpos = mDocument->glyphStartPostion(line, glyphIndex);
+        int glyphIndex = xposToGlyphIndex(line, xpos);
+        xpos = glyphStartX(line, glyphIndex);
     }
-    return DisplayCoord{xpos, row};
+    return VisualPos{xpos - segStartX, row * mTextHeight};
 }
 
-QPoint QSynEdit::displayCoordToPixels(const DisplayCoord &coord) const
+QPoint QSynEdit::displayCoordToPixels(const VisualPos &coord) const
 {
     QPoint result;
     result.setX(coord.x + textOffset());
-    result.setY((coord.row-1) * mTextHeight - mTopPos);
+    result.setY(coord.y - mTopPos);
     return result;
 }
 
-/**
- * @brief takes a position in the text and transforms it into
- *  the row and column it appears to be on the screen
- * @param p
- * @return
- */
-DisplayCoord QSynEdit::bufferToDisplayPos(const CharPos &p) const
+VisualPos QSynEdit::bufferToDisplayPos(const CharPos &p) const
 {
-    Q_ASSERT(validInDoc(p));
-    DisplayCoord result {p.ch,p.line};
+    Q_ASSERT(validCaretPos(p));
+    VisualPos result {p.ch, p.line * mTextHeight};
     if (p.line<0)
         return result;
-    // Account for tabs and charColumns
-    if (p.line<mDocument->count())
-        result.x = charToGlyphLeft(p.line,p.ch);
-    result.row = lineToRow(result.row);
+    if (p.line<mDocument->count()) {
+        int row;
+        if (mOptions.testFlag(EditorOption::WordWrap)) {
+            int segment;
+            charToSegmentCoord(p.line, p.ch, segment, result.x);
+            row = lineSegmentToRow(p.line, segment);
+        } else {
+            result.x = charToGlyphLeft(p.line,p.ch);
+            row = lineToRow(p.line);
+        }
+        result.y = row * mTextHeight;
+    }
     return result;
 }
 
-/**
- * @brief takes a position on screen and transfrom it into position of text
- * @param p
- * @return
- */
-CharPos QSynEdit::displayToBufferPos(const DisplayCoord &p) const
+CharPos QSynEdit::displayToBufferPos(const VisualPos &p) const
 {
-    CharPos result{p.x,p.row};
-    if (p.row<1)
+    if (p.y<0)
+        return CharPos{p.x,-1};
+    int row = p.y / mTextHeight;
+    CharPos result{p.x,row};
+    if (mOptions.testFlag(EditorOption::WordWrap)) {
+        int line, segment;
+        rowToLineSegment(row, line, segment);
+        result.line = line;
+        if (line < mDocument->count())
+            result.ch = segmentCoordToChar(line, segment, p.x);
         return result;
+    }
     // Account for code folding
-    result.line = rowToLine(p.row);
+    result.line = rowToLine(row);
     // Account for tabs
-    if (result.line <= mDocument->count() ) {
+    if (result.line < mDocument->count() ) {
         result.ch = xposToGlyphStartChar(result.line,p.x);
     }
     return result;
 }
 
-int QSynEdit::leftSpaces(const QString &line) const
+int QSynEdit::leftSpaces(const QString &lineText) const
 {
     int result = 0;
     if (mOptions.testFlag(EditorOption::AutoIndent)) {
-        for (QChar ch:line) {
+        for (QChar ch:lineText) {
             if (ch == '\t') {
                 result += tabSize() - (result % tabSize());
             } else if (ch == ' ') {
@@ -732,55 +1245,238 @@ int QSynEdit::charToGlyphLeft(int line, int ch) const
 {
     QString s = getDisplayStringAtLine(line);
     Q_ASSERT(ch>=0 && ch<=s.length());
-    return mDocument->charToGlyphStartPosition(line, s, ch);
+    return charToGlyphStartX(line, s, ch);
 }
 
 int QSynEdit::charToGlyphLeft(int line, const QString &s, int ch) const
 {
-    return mDocument->charToGlyphStartPosition(line, s, ch);
+    return charToGlyphStartX(line, s, ch);
 }
 
-// int QSynEdit::charToColumn(const QString &s, int aChar) const
-// {
-//     return mDocument->charToColumn(s, aChar);
 // }
 
 int QSynEdit::xposToGlyphStartChar(int line, int xpos) const
 {
     Q_ASSERT(line>=0 && line < mDocument->count());
     QString s = getDisplayStringAtLine(line);
-    return mDocument->xposToGlyphStartChar(line,s,xpos);
+    return xposToGlyphStartChar(line,s,xpos);
 }
 
 int QSynEdit::xposToGlyphStartChar(int line, const QString &s, int xpos) const
 {
     Q_ASSERT(line>=0 && line < mDocument->count());
-    return mDocument->xposToGlyphStartChar(line,s,xpos);
+    QList<int> glyphPositionList;
+    int width;
+    if (mDocument->getLine(line) == s) {
+        const WrapLayout &layout = wrapLayout(line);
+        glyphPositionList = layout.glyphStartXList;
+        width = layout.totalWidth;
+    } else {
+        glyphPositionList = mGlyphCalculator.calcGlyphPositionList(s, width);
+    }
+    int glyphIdx = searchForSegmentIdx(glyphPositionList, width, xpos);
+    return mDocument->glyphStartChar(line, glyphIdx);
 }
 
 int QSynEdit::xposToGlyphLeft(int line, int xpos) const
 {
     Q_ASSERT(line>=0 && line < mDocument->count());
-    int glyphIndex = mDocument->xposToGlyphIndex(line,xpos);
-    return mDocument->glyphStartPostion(line,glyphIndex);
+    int glyphIndex = xposToGlyphIndex(line,xpos);
+    return glyphStartX(line,glyphIndex);
 }
 
-// int QSynEdit::xposToGlyphRight(int line, int xpos) const
 // {
 //     Q_ASSERT(line>=1 && line <= mDocument->count());
-//     int glyphIndex = mDocument->xposToGlyphIndex(line-1,xpos);
-//     return mDocument->glyphStartPostion(line-1,glyphIndex) + mDocument->glyphLength(line-1,glyphIndex)+1;
+//     int glyphIndex = xposToGlyphIndex(line-1,xpos);
+//     return glyphStartX(line-1,glyphIndex) + mDocument->glyphLength(line-1,glyphIndex)+1;
 // }
 
-int QSynEdit::stringWidth(const QString &line, int left) const
+int QSynEdit::stringWidth(const QString &lineText, int left) const
 {
-    return mDocument->stringWidth(line, left);
+    return mGlyphCalculator.stringWidth(lineText, left);
 }
 
-int QSynEdit::getLineIndent(const QString &line) const
+int QSynEdit::lineWidth(int line) const
+{
+    if (line>=0 && line < mDocument->count())
+        return wrapLayout(line).totalWidth;
+    return 0;
+}
+
+int QSynEdit::lineWidth(int line, const QString &newText) const
+{
+    if (line<0 || line >= mDocument->count())
+        return 0;
+    if (mDocument->getLine(line)==newText)
+        return wrapLayout(line).totalWidth;
+    return mGlyphCalculator.stringWidth(newText,0);
+}
+
+int QSynEdit::maxLineWidth() const
+{
+    if (mMaxLineWidthMaybeStale)
+        return -1;
+    if (mMaxLineWidthSeq != 0) {
+        auto it = mWrapLayouts.constFind(mMaxLineWidthSeq);
+        if (it != mWrapLayouts.constEnd())
+            return it->totalWidth;
+        mMaxLineWidthSeq = 0;
+        mMaxLineWidthMaybeStale = true;
+        noteMaxLineWidthDirty();
+    }
+    if (mDocument->empty())
+        return 0;
+    return -1;
+}
+
+QList<int> QSynEdit::glyphStartXList(int line) const
+{
+    return wrapLayout(line).glyphStartXList;
+}
+
+int QSynEdit::glyphStartX(int line, int glyphIdx) const
+{
+    if (line<0 || line>=mDocument->count())
+        return 0;
+    if (glyphIdx<0)
+        return 0;
+    const WrapLayout &layout = wrapLayout(line);
+    if (glyphIdx >= layout.glyphStartXList.length())
+        return layout.totalWidth;
+    return layout.glyphStartXList[glyphIdx];
+}
+
+int QSynEdit::glyphWidth(int line, int glyphIdx) const
+{
+    if (line<0 || line>=mDocument->count())
+        return 0;
+    const WrapLayout &layout = wrapLayout(line);
+    return calcSegmentInterval(layout.glyphStartXList, layout.totalWidth, glyphIdx);
+}
+
+int QSynEdit::glyphWidth(const QString &glyph, int left) const
+{
+    return mGlyphCalculator.glyphWidth(glyph, left);
+}
+
+int QSynEdit::xposToGlyphIndex(int line, int xpos) const
+{
+    if (line<0 || line>=mDocument->count())
+        return 0;
+    const WrapLayout &layout = wrapLayout(line);
+    return searchForSegmentIdx(layout.glyphStartXList, layout.totalWidth, xpos);
+}
+
+int QSynEdit::charToGlyphStartX(int line, int charPos) const
+{
+    if (line<0 || line>=mDocument->count())
+        return 0;
+    QString lineText = mDocument->getLine(line);
+    QList<int> glyphStartCharList = mDocument->getGlyphStartCharList(line, lineText);
+    int glyphIdx = searchForSegmentIdx(glyphStartCharList, lineText.length(), charPos);
+    return glyphStartX(line, glyphIdx);
+}
+
+int QSynEdit::charToGlyphStartX(int line, const QString &newStr, int charPos) const
+{
+    if (line>=0 && line<mDocument->count() && mDocument->getLine(line) == newStr)
+        return charToGlyphStartX(line, charPos);
+    QList<int> glyphStartCharList = calcGlyphStartCharList(newStr);
+    int glyphIdx = searchForSegmentIdx(glyphStartCharList, newStr.length(), charPos);
+    int width;
+    QList<int> glyphStartXList = mGlyphCalculator.calcGlyphPositionList(newStr, width);
+    if (glyphIdx<glyphStartCharList.length())
+        return glyphStartXList[glyphIdx];
+    return width;
+}
+
+int QSynEdit::spaceWidth() const
+{
+    return mGlyphCalculator.spaceWidth();
+}
+
+void QSynEdit::invalidateAllLineMetrics()
+{
+    mWrapLayouts.clear();
+    mWrapMissingSeqs.clear();
+    for (int line = 0; line < mDocument->count(); ++line)
+        mWrapMissingSeqs.insert(mDocument->getLineSeq(line));
+    mWrapGeneration++;
+    mWrapDirtySeqs.clear();
+    mWrapAllComputed = false;
+    mMaxLineWidthSeq = 0;
+    mMaxLineWidthMaybeStale = true;
+    noteMaxLineWidthDirty();
+    // every cached layout is gone: the row index falls back to the
+    // 1-segment estimate for all lines (hidden flags are kept)
+    mRowIndex.resetSegCounts();
+    // re-sync mTopPos with the fresh (estimate) mapping: the anchor is
+    // authoritative, so the pixel offset must be re-derived from it —
+    // otherwise painting maps the stale pixel value through the reset tree
+    // and shows the wrong content until the next sweep completes
+    recalcTopPosFromAnchor();
+    // eager: recompute in the background on every full invalidation
+    scheduleWrapLayoutJob();
+}
+
+
+void QSynEdit::compactLineMetrics()
+{
+    // entries of deleted lines are unreachable (seqs are never reused) but
+    // would leak; rebuild when the map grows well past the line count
+    if (mWrapLayouts.size() > 2*mDocument->count()+64) {
+        for (auto it = mWrapLayouts.begin(); it != mWrapLayouts.end();) {
+            if (!mDocument->findLineBySeq(it.key()))
+                it = mWrapLayouts.erase(it);
+            else
+                ++it;
+        }
+    }
+}
+
+void QSynEdit::noteMaxLineWidthDirty() const
+{
+    mMaxLineWidthUpdatePending = true;
+}
+
+void QSynEdit::recomputeMaxLineWidthAndNotify() const
+{
+    int maxWidth = -1;
+    size_t maxSeq = 0;
+    bool complete = true;
+    for (int line = 0; line < mDocument->count(); ++line) {
+        size_t seq = mDocument->getLineSeq(line);
+        auto it = mWrapLayouts.constFind(seq);
+        if (it == mWrapLayouts.constEnd()) {
+            complete = false;
+            continue;
+        }
+        if (it->totalWidth > maxWidth) {
+            maxWidth = it->totalWidth;
+            maxSeq = seq;
+        }
+    }
+    if (maxSeq != 0)
+        mMaxLineWidthSeq = maxSeq;
+    mMaxLineWidthMaybeStale = !complete;
+    if (complete)
+        finalizeMaxLineWidth();
+}
+
+void QSynEdit::finalizeMaxLineWidth() const
+{
+    if (!mMaxLineWidthUpdatePending || mMaxLineWidthMaybeStale)
+        return;
+    if (mMaxLineWidthSeq == 0 && !mDocument->empty())
+        return;
+    mMaxLineWidthUpdatePending = false;
+    updateHScrollBarLater();
+}
+
+int QSynEdit::getLineIndent(const QString &lineText) const
 {
     int indents = 0;
-    for (QChar ch:line) {
+    for (QChar ch:lineText) {
         switch(ch.unicode()) {
         case '\t':
             indents+=tabSize();
@@ -795,56 +1491,18 @@ int QSynEdit::getLineIndent(const QString &line) const
     return indents;
 }
 
-int QSynEdit::rowToLine(int aRow) const
+int QSynEdit::rowToLine(int row) const
 {
-    int line;
-    if (useCodeFolding())
-        line = foldRowToLine(aRow);
-    else
-        line = aRow-1;
-    if (line<0)
-        line = 0;
-    if (line>=mDocument->count())
-        line = mDocument->count()-1;
+    int line, segment;
+    mRowIndex.lineSegAtVisibleRow(row, line, segment);
     return line;
 }
 
-int QSynEdit::lineToRow(int aLine) const
+int QSynEdit::lineToRow(int line) const
 {
-    if (useCodeFolding())
-        return foldLineToRow(aLine);
-    else
-        return aLine+1;
+    return mRowIndex.visibleSegsBefore(line);
 }
 
-int QSynEdit::foldRowToLine(int row) const
-{
-    int resultLine = row-1;
-    for (int i=0;i<mCodeBlocks.count();i++) {
-        PCodeBlock range = mCodeBlocks[i];
-        if (range->collapsed && !range->parentCollapsed() && range->fromLine < resultLine) {
-            resultLine += range->linesCollapsed();
-        }
-    }
-    return resultLine;
-}
-
-int QSynEdit::foldLineToRow(int line) const
-{
-    int resultRow = line+1;
-    for (int i=mCodeBlocks.count()-1;i>=0;i--) {
-        PCodeBlock range =mCodeBlocks[i];
-        if (range->collapsed && !range->parentCollapsed()) {
-            // Line is found after fold
-            if (range->toLine < line)
-                resultRow -= range->linesCollapsed();
-            // Inside fold
-            else if (range->fromLine < line && line <= range->toLine)
-                resultRow -= line - range->fromLine;
-        }
-    }
-    return resultRow;
-}
 
 void QSynEdit::setDefaultKeystrokes()
 {
@@ -858,18 +1516,18 @@ void QSynEdit::setExtraKeystrokes()
 
 void QSynEdit::invalidateLine(int line)
 {
-    QRect rcInval;
     if (line<0 || (line>=mDocument->count() &&
                    line!=0) || !isVisible())
         return;
 
-    // invalidate text area of this line
-    int row = lineToRow(line);
-    if (row >= yposToRow(0) && row <= yposToRow(clientHeight())) {
-        rcInval = { mGutterWidth,
-                    mTextHeight * (row-1) - mTopPos,
-                    clientWidth(),
-                    mTextHeight};
+    // invalidate text area of this line (all of its wrap segments);
+    // the window row is walked from the anchor: exact under any mapping
+    // state, and lines outside the window need no repaint
+    int row = windowRowOfLineSegment(line, 0);
+    int y = row * mTextHeight - (mTopPos % mTextHeight);
+    int height = mTextHeight * wrapSegmentCount(line);
+    if (y + height >= 0 && y < clientHeight()) {
+        QRect rcInval = { mGutterWidth, y, clientWidth(), height };
         invalidateRect(rcInval);
     }
 }
@@ -886,24 +1544,29 @@ void QSynEdit::invalidateLines(int startLine, int endLine)
         startLine = std::max(startLine, 0);
         endLine = std::max(endLine, 0);
 
-        int firstRow = lineToRow(startLine);
+        // window rows walked from the anchor (exact under any mapping
+        // state), capped outside the window
+        int firstRow = windowRowOfLineSegment(startLine, 0);
         int lastRow;
         if (endLine>= mDocument->count())
-            lastRow = lineToRow(mDocument->count() + mLinesInWindow + 2); // paint empty space beyond last line
+            lastRow = mLinesInWindow + 2; // paint empty space beyond last line
         else
-            lastRow = lineToRow(endLine-1);
+            lastRow = windowRowOfLineSegment(endLine-1, wrapSegmentCount(endLine-1)-1);
 
-        int firstLineTop = std::max((firstRow-1)*mTextHeight, mTopPos);
-        int lastLineBottom = std::min(lastRow*mTextHeight, mTopPos+clientHeight());
+        int firstLineTop = std::max(firstRow*mTextHeight - (mTopPos % mTextHeight), 0);
+        int lastLineBottom = std::min((lastRow+1)*mTextHeight - (mTopPos % mTextHeight),
+                                      clientHeight());
 
         // qDebug()<<firstLineTop<<lastLineBottom<<firstLine<<lastLine;
         // any line visible?
-        QRect rcInval = {
-            clientLeft()+mGutterWidth,
-            firstLineTop - mTopPos,
-            clientWidth(), lastLineBottom - firstLineTop
-        };
-        invalidateRect(rcInval);
+        if (lastLineBottom > firstLineTop) {
+            QRect rcInval = {
+                clientLeft()+mGutterWidth,
+                firstLineTop,
+                clientWidth(), lastLineBottom - firstLineTop
+            };
+            invalidateRect(rcInval);
+        }
         // qDebug()<<rcInval;
     }
 }
@@ -925,36 +1588,27 @@ void QSynEdit::invalidate()
 
 bool QSynEdit::selAvail() const
 {
-    if (mSelectionBegin.ch == mSelectionEnd.ch && mSelectionBegin.line == mSelectionEnd.line)
-        return false;
-    // start line != end line  or start char != end char
-    if (mActiveSelectionMode==SelectionMode::Column) {
-        if (mSelectionBegin.line != mSelectionEnd.line) {
-            DisplayCoord coordBegin = bufferToDisplayPos(mSelectionBegin);
-            DisplayCoord coordEnd = bufferToDisplayPos(mSelectionEnd);
-            return coordBegin.x!=coordEnd.x;
-        } else
-            return true;
-    }
-    return true;
+    // a selection exists iff its anchor differs from its active end,
+    // even if its content is empty (e.g. a zero-width column selection)
+    return mSelectionBegin != mSelectionEnd;
 }
 
-bool QSynEdit::colSelAvail() const
+bool QSynEdit::hasSelContent() const
 {
+    if (!selAvail())
+        return false;
     if (mActiveSelectionMode != SelectionMode::Column)
-        return false;
-    if (mSelectionBegin.ch == mSelectionEnd.ch && mSelectionBegin.line == mSelectionEnd.line)
-        return false;
-    if (mSelectionBegin.line == mSelectionEnd.line && mSelectionBegin.ch!=mSelectionEnd.ch)
         return true;
-    DisplayCoord coordBegin = bufferToDisplayPos(mSelectionBegin);
-    DisplayCoord coordEnd = bufferToDisplayPos(mSelectionEnd);
-    return coordBegin.x!=coordEnd.x;
+    if (mSelectionBegin.line == mSelectionEnd.line)
+        return true; // same line and begin != end, so chars differ
+    VisualPos coordBegin = bufferToDisplayPos(mSelectionBegin);
+    VisualPos coordEnd = bufferToDisplayPos(mSelectionEnd);
+    return coordBegin.x != coordEnd.x;
 }
 
 QString QSynEdit::wordAtCursor() const
 {
-    return tokenAt(caretXY());
+    return tokenAt(caretPos());
 }
 
 QString QSynEdit::tokenAt(const CharPos &pos) const
@@ -963,7 +1617,7 @@ QString QSynEdit::tokenAt(const CharPos &pos) const
     int start;
     QString token;
     PTokenAttribute attr;
-    if (getTokenAttriAtRowCol(pos, token, start, attr)) {
+    if (getTokenAttr(pos, token, start, attr)) {
         return token;
     }
     return QString();
@@ -972,61 +1626,52 @@ QString QSynEdit::tokenAt(const CharPos &pos) const
 QChar QSynEdit::charAt(const CharPos &pos) const
 {
     if ((pos.line >= 0) && (pos.line < mDocument->count())) {
-        QString line = mDocument->getLine(pos.line);
-        int len = line.length();
+        QString lineText = mDocument->getLine(pos.line);
+        int len = lineText.length();
         if (len == 0)
             return QChar(0);
         if (pos.ch<0 || pos.ch>=len)
             return QChar(0);
-        return line[pos.ch];
+        return lineText[pos.ch];
     }
     return QChar(0);
 }
 
 void QSynEdit::setCaretAndSelection(const CharPos &posCaret, const CharPos &posSelBegin, const CharPos &posSelEnd)
 {
+    // Note: this function does NOT touch the active selection mode.
+    // Callers that intend a normal-mode selection must reset the mode
+    // themselves; mode-preserving (e.g. column-mode) code should use
+    // the internal setters instead.
     beginInternalChanges();
-    internalSetCaretXY(ensureCharPosValid(posCaret));
-    setActiveSelectionMode(SelectionMode::Normal);
-    internalSetSelBegin(ensureCharPosValid(posSelBegin));
-    internalSetSelEnd(ensureCharPosValid(posSelEnd));
+    internalSetCaretPos(ensureCaretPosValid(posCaret));
+    internalSetSelBegin(ensureCaretPosValid(posSelBegin));
+    internalSetSelEnd(ensureCaretPosValid(posSelEnd));
     endInternalChanges();
 }
 
 void QSynEdit::loadFromFile(const QString& filename, const QByteArray& encoding, QByteArray& realEncoding)
 {
-    int oldCount = mDocument->count();
     beginEditing();
-    internalClearAll();
+    resetEditState();
     mDocument->loadFromFile(filename, encoding, realEncoding);
-    reparseDocument();
-    emit linesDeleted(0, oldCount);
-    emit linesInserted(0, mDocument->count());
-    updateVScrollbar();
+    setStatusChanged(StatusChange::FileLoaded);
     endEditing();
 }
 
-void QSynEdit::setContent(const QString &text)
+void QSynEdit::loadContent(const QString &text)
 {
-    int oldCount = mDocument->count();
     beginEditing();
-    internalClearAll();
+    resetEditState();
     mDocument->setText(text);
-    reparseDocument();
-    emit linesDeleted(0, oldCount);
-    emit linesInserted(0, mDocument->count());
     endEditing();
 }
 
-void QSynEdit::setContent(const QStringList &text)
+void QSynEdit::loadContent(const QStringList &text)
 {
-    int oldCount = mDocument->count();
     beginEditing();
-    internalClearAll();
+    resetEditState();
     mDocument->setContents(text);
-    reparseDocument();
-    emit linesDeleted(0, oldCount);
-    emit linesInserted(0, mDocument->count());
     endEditing();
 }
 
@@ -1056,6 +1701,32 @@ void QSynEdit::unCollpaseAll()
     endInternalChanges();
 }
 
+namespace {
+CharPos lineEndPos(const QSynEdit *editor, int line)
+{
+    if (line + 1 < editor->lineCount())
+        return CharPos{0, line + 1};
+    return CharPos{(int)(editor->lineText(line).length()) , line};
+}
+
+bool hasSingleFullLineSelection(const QSynEdit *editor)
+{
+    if (editor->activeSelectionMode() != SelectionMode::Normal)
+        return false;
+    CharPos start = editor->selBegin();
+    CharPos end = editor->selEnd();
+    if (end < start)
+        std::swap(start, end);
+    if (start.ch != 0)
+        return false;
+    if (end.line == start.line + 1)
+        return end.ch == 0;
+    if (end.line == start.line)
+        return end.ch == editor->lineText(start.line).length();
+    return false;
+}
+}
+
 void QSynEdit::processGutterClick(QMouseEvent *event)
 {
     int x = event->pos().x();
@@ -1071,9 +1742,10 @@ void QSynEdit::processGutterClick(QMouseEvent *event)
             QRect rect;
             rect.setLeft(mGutterWidth - mGutter.rightOffset());
             rect.setRight(rect.left() + mGutter.rightOffset() - 4);
-            rect.setTop((row - 1) * mTextHeight - mTopPos);
+            rect.setTop(row * mTextHeight - mTopPos);
             rect.setBottom(rect.top() + mTextHeight - 1);
             if (rect.contains(event->pos())) {
+                setCaretPos(CharPos{0, foldRange->fromLine});
                 if (foldRange->collapsed)
                     uncollapse(foldRange);
                 else
@@ -1081,6 +1753,25 @@ void QSynEdit::processGutterClick(QMouseEvent *event)
                 return;
             }
         }
+    }
+
+    if (line >= 0 && line < mDocument->count()
+            && event->button() == Qt::LeftButton
+            && mGutter.showLineNumbers() && x >= mGutter.leftOffset()) {
+        CharPos start{0, line};
+        CharPos end = lineEndPos(this, line);
+        if (event->modifiers() == Qt::ShiftModifier
+                && hasSingleFullLineSelection(this)) {
+            CharPos selectedStart = std::min(selBegin(), selEnd());
+            CharPos selectedEnd = std::max(selBegin(), selEnd());
+            if (selectedStart < start)
+                start = selectedStart;
+            if (end < selectedEnd)
+                end = selectedEnd;
+        }
+        setActiveSelectionMode(SelectionMode::Normal);
+        setCaretAndSelection(caretPos(), start, end);
+        return;
     }
 
     // If not, check gutter marks
@@ -1097,38 +1788,39 @@ void QSynEdit::clearUndo()
 
 void QSynEdit::showCaret()
 {
-    if (m_blinkTimerId==0)
-        m_blinkTimerId = startTimer(500);
-    m_blinkStatus = 1;
+    if (mBlinkTimerId!=0)
+        killTimer(mBlinkTimerId);
+    mBlinkTimerId = startTimer(500);
+    mBlinkStatus = 1;
     updateCaret();
 }
 
 void QSynEdit::hideCaret()
 {
-    if (m_blinkTimerId!=0) {
-        killTimer(m_blinkTimerId);
-        m_blinkTimerId = 0;
-        m_blinkStatus = 0;
+    if (mBlinkTimerId!=0) {
+        killTimer(mBlinkTimerId);
+        mBlinkTimerId = 0;
+        mBlinkStatus = 0;
         updateCaret();
     }
 }
 
 bool QSynEdit::inSelection(const CharPos &pos) const
 {
-    CharPos ptBegin = selBegin();
-    CharPos ptEnd = selEnd();
-    if ((pos.line >= ptBegin.line) && (pos.line <= ptEnd.line) &&
-            ((ptBegin.line != ptEnd.line) || (ptBegin.ch != ptEnd.ch))) {
+    CharPos blockBegin = selBegin();
+    CharPos blockEnd = selEnd();
+    if ((pos.line >= blockBegin.line) && (pos.line <= blockEnd.line) &&
+            ((blockBegin.line != blockEnd.line) || (blockBegin.ch != blockEnd.ch))) {
         if (mActiveSelectionMode == SelectionMode::Column) {
-            if (ptBegin.ch > ptEnd.ch)
-                return (pos.ch >= ptEnd.ch) && (pos.ch < ptBegin.ch);
-            else if (ptBegin.ch < ptEnd.ch)
-                return (pos.ch >= ptBegin.ch) && (pos.ch < ptEnd.ch);
+            if (blockBegin.ch > blockEnd.ch)
+                return (pos.ch >= blockEnd.ch) && (pos.ch < blockBegin.ch);
+            else if (blockBegin.ch < blockEnd.ch)
+                return (pos.ch >= blockBegin.ch) && (pos.ch < blockEnd.ch);
             else
                 return false;
         } else
-            return ((pos.line > ptBegin.line) || (pos.ch >= ptBegin.ch)) &&
-      ((pos.line < ptEnd.line) || (pos.ch < ptEnd.ch));
+            return ((pos.line > blockBegin.line) || (pos.ch >= blockBegin.ch)) &&
+      ((pos.line < blockEnd.line) || (pos.ch < blockEnd.ch));
     } else
         return false;
 }
@@ -1194,7 +1886,7 @@ CharPos QSynEdit::getTokenBegin(const CharPos &pos) const
     int start;
     QString token;
     PTokenAttribute attr;
-    if (getTokenAttriAtRowCol(pos, token, start, attr)) {
+    if (getTokenAttr(pos, token, start, attr)) {
         if (!token.isEmpty())
             return CharPos(start, pos.line);
     }
@@ -1208,7 +1900,7 @@ CharPos QSynEdit::getTokenEnd(const CharPos &pos) const
     int start;
     QString token;
     PTokenAttribute attr;
-    if (getTokenAttriAtRowCol(pos, token, start, attr)) {
+    if (getTokenAttr(pos, token, start, attr)) {
         if (!token.isEmpty())
             return CharPos(start+token.length(), pos.line);
     }
@@ -1330,7 +2022,7 @@ bool QSynEdit::getContainingBlockStart(const CharPos &pos, CharPos &blockStart) 
             if (line == pos.line && syntaxer->getTokenPos() >= pos.ch) {
                 break;
             }
-            TokenType tokenType = syntaxer->getTokenAttribute()->tokenType();
+            TokenType tokenType = syntaxer->getTokenType();
             if ( tokenType != TokenType::String
                  && tokenType != TokenType::Character
                  && tokenType != TokenType::Comment) {
@@ -1379,7 +2071,7 @@ bool QSynEdit::getContainingBlockEnd(const CharPos &pos, CharPos &blockEnd) cons
     for (int line=pos.line;line<mDocument->count();line++) {
         syntaxer->setLine(line, mDocument->getLine(line), mDocument->getLineSeq(line));
         while(!syntaxer->eol()) {
-            TokenType tokenType = syntaxer->getTokenAttribute()->tokenType();
+            TokenType tokenType = syntaxer->getTokenType();
             if (line == pos.line && syntaxer->getTokenPos() <= pos.ch) {
                 goto MOVE_NEXT_2;
             }
@@ -1411,7 +2103,7 @@ CharPos QSynEdit::fileEnd() const
 
 void QSynEdit::selCurrentToken()
 {
-    selTokenAt(caretXY());
+    selTokenAt(caretPos());
 }
 
 void QSynEdit::selTokenAt(const CharPos &pos)
@@ -1421,12 +2113,183 @@ void QSynEdit::selTokenAt(const CharPos &pos)
     int start;
     QString token;
     PTokenAttribute attr;
-    if (getTokenAttriAtRowCol(pos, token, start, attr)) {
-        if (!token.isEmpty()) {
-            CharPos vWordStart{start, pos.line};
-            CharPos vWordEnd{start+(int)token.length(), pos.line};
-            setCaretAndSelection(vWordEnd, vWordStart, vWordEnd);
+    TokenType tokenType;
+    auto isWordChar = [](QChar ch) {
+        return ch == '_' || ch.isLetterOrNumber();
+    };
+    auto isEscapeToken = [](const QString &text) {
+        if (text.length() < 2 || !text.startsWith('\\'))
+            return false;
+        switch (text[1].unicode()) {
+        case '\'':
+        case '"':
+        case '?':
+        case 'a':
+        case 'b':
+        case 'f':
+        case 'n':
+        case 'r':
+        case 't':
+        case 'v':
+        case '\\':
+        case '0':
+        case '1':
+        case '2':
+        case '3':
+        case '4':
+        case '5':
+        case '6':
+        case '7':
+        case '8':
+        case '9':
+        case 'x':
+        case 'u':
+        case 'U':
+            return true;
+        default:
+            return false;
         }
+    };
+    bool endOfLine = pos.ch == mDocument->getLine(pos.line).length() && pos.ch > 0;
+    bool hasToken = endOfLine
+            ? getTokenAttr(CharPos{pos.ch - 1, pos.line}, token, start, attr, &tokenType)
+            : getTokenAttr(pos, token, start, attr, &tokenType);
+    if (hasToken) {
+        bool extracted = endOfLine && tokenType != TokenType::Default;
+        int offset = pos.ch - start;
+        if ((tokenType == TokenType::String || tokenType == TokenType::Character)
+                && isEscapeToken(token))
+            extracted = true;
+        if (!extracted && start == pos.ch && !token.isEmpty()
+                && !isWordChar(token.front()) && pos.ch > 0
+                && (offset >= token.length() || token[offset] != '\\')) {
+            QString previousToken;
+            int previousStart;
+            if (getTokenAttr(CharPos{pos.ch - 1, pos.line},
+                             previousToken, previousStart, attr)
+                    && previousStart + previousToken.length() == pos.ch) {
+                if (isEscapeToken(previousToken)) {
+                    token = previousToken;
+                    start = previousStart;
+                    extracted = true;
+                } else {
+                    int wordStart = previousToken.length();
+                    while (wordStart > 0 && isWordChar(previousToken[wordStart - 1]))
+                        --wordStart;
+                    if (wordStart < previousToken.length()) {
+                        token = previousToken.mid(wordStart);
+                        start = previousStart + wordStart;
+                        extracted = true;
+                    }
+                }
+            }
+        }
+        if (!extracted && tokenType == TokenType::Default
+                && mSyntaxer->language() == ProgrammingLanguage::CPP) {
+            QString lineText = mDocument->getLine(pos.line);
+            int bodyStart = 0;
+            while (bodyStart < lineText.length() && isSpaceChar(lineText[bodyStart]))
+                ++bodyStart;
+            if (bodyStart < lineText.length() && lineText[bodyStart] == '#')
+                ++bodyStart;
+            while (bodyStart < lineText.length() && isSpaceChar(lineText[bodyStart]))
+                ++bodyStart;
+            while (bodyStart < lineText.length() && isWordChar(lineText[bodyStart]))
+                ++bodyStart;
+            while (bodyStart < lineText.length() && isSpaceChar(lineText[bodyStart]))
+                ++bodyStart;
+            while (bodyStart < lineText.length() && isWordChar(lineText[bodyStart]))
+                ++bodyStart;
+            PSyntaxer syntaxer = mDocument->createSyntaxerInstance();
+            syntaxer->resetState();
+            syntaxer->setLine(0, lineText.mid(bodyStart), 0);
+            int bodyOffset = pos.ch - bodyStart - (endOfLine ? 1 : 0);
+            QString previousToken;
+            int previousStart = 0;
+            while (!syntaxer->eol()) {
+                QString currentToken = syntaxer->getToken();
+                int currentStart = syntaxer->getTokenPos();
+                int currentEnd = currentStart + currentToken.length();
+                if (bodyOffset >= currentStart && bodyOffset < currentEnd) {
+                    int currentOffset = bodyOffset - currentStart;
+                    if (isEscapeToken(currentToken)) {
+                        token = currentToken;
+                        start = bodyStart + currentStart;
+                        extracted = true;
+                        break;
+                    }
+                    if (!endOfLine && currentOffset == 0 && !currentToken.isEmpty()
+                            && !isWordChar(currentToken.front()) && !previousToken.isEmpty()
+                            && previousStart + previousToken.length() == currentStart) {
+                        if (isEscapeToken(previousToken)) {
+                            token = previousToken;
+                            start = bodyStart + previousStart;
+                            extracted = true;
+                            break;
+                        }
+                        int wordStart = previousToken.length();
+                        while (wordStart > 0 && isWordChar(previousToken[wordStart - 1]))
+                            --wordStart;
+                        if (wordStart < previousToken.length()) {
+                            token = previousToken.mid(wordStart);
+                            start = bodyStart + previousStart + wordStart;
+                            extracted = true;
+                            break;
+                        }
+                    }
+                    if (currentOffset > 0 && !isWordChar(currentToken[currentOffset])
+                            && isWordChar(currentToken[currentOffset - 1])) {
+                        int wordStart = currentOffset;
+                        while (wordStart > 0 && isWordChar(currentToken[wordStart - 1]))
+                            --wordStart;
+                        token = currentToken.mid(wordStart, currentOffset - wordStart);
+                        currentStart += wordStart;
+                    } else if (isWordChar(currentToken[currentOffset])) {
+                        int wordStart = currentOffset;
+                        int wordEnd = currentOffset + 1;
+                        while (wordStart > 0 && isWordChar(currentToken[wordStart - 1]))
+                            --wordStart;
+                        while (wordEnd < currentToken.length() && isWordChar(currentToken[wordEnd]))
+                            ++wordEnd;
+                        token = currentToken.mid(wordStart, wordEnd - wordStart);
+                        currentStart += wordStart;
+                    } else {
+                        token = currentToken;
+                    }
+                    start = bodyStart + currentStart;
+                    extracted = true;
+                    break;
+                }
+                previousToken = currentToken;
+                previousStart = currentStart;
+                syntaxer->next();
+            }
+        }
+        if (!extracted) {
+            if (offset > 0 && offset < token.length()
+                    && !isWordChar(token[offset]) && isWordChar(token[offset - 1])) {
+                int wordStart = offset;
+                while (wordStart > 0 && isWordChar(token[wordStart - 1]))
+                    --wordStart;
+                token = token.mid(wordStart, offset - wordStart);
+                start += wordStart;
+            } else if (offset >= 0 && offset < token.length() && isWordChar(token[offset])) {
+                int wordStart = offset;
+                int wordEnd = offset + 1;
+                while (wordStart > 0 && isWordChar(token[wordStart - 1]))
+                    --wordStart;
+                while (wordEnd < token.length() && isWordChar(token[wordEnd]))
+                    ++wordEnd;
+                token = token.mid(wordStart, wordEnd - wordStart);
+                start += wordStart;
+            }
+        }
+    }
+    if (!token.isEmpty()) {
+        CharPos wordStart{start, pos.line};
+        CharPos wordEnd{start+(int)token.length(), pos.line};
+        setActiveSelectionMode(SelectionMode::Normal);
+        setCaretAndSelection(wordEnd, wordStart, wordEnd);
     }
     endInternalChanges();
 }
@@ -1443,20 +2306,18 @@ void QSynEdit::doShrinkSelection(const CharPos &pos)
     //todo
 }
 
-bool QSynEdit::shouldInsertAfterCurrentLine(int line, const QString &newLineText, const QString &newLineText2, bool undoingItem) const
+bool QSynEdit::shouldInsertAfterCurrentLine(int line, const QString &newLineText, const QString &newLineText2) const
 {
-    if (undoingItem) {
-        if (line+1>=mDocument->count()-1) //undoing
-            return false;
-    } else {
-        if (line+1>=mDocument->count())
-            return false;
-    }
+    // the split order decides which half keeps the line's identity (seq):
+    // fold blocks and marks track lines by seq, so the half carrying block
+    // tokens must stay on the original line object. If the left half has no
+    // block delta the tokens are in the right half -> insert before.
     if (newLineText2.trimmed().isEmpty())
         return true;
     PSyntaxState oldState = mDocument->getSyntaxState(line);
     PSyntaxState newState = calcSyntaxStateAtLine(line, newLineText);
-    if (newState->blockStarted == 0 && newState->blockEnded==0)
+    if (newState->blockStarted == 0 && newState->blockEnded==0
+            && newState->blockEvents.isEmpty())
         return false;
     return true;
 }
@@ -1468,7 +2329,8 @@ bool QSynEdit::shouldDeleteNextLine(int line, const QString &currentLineText, co
     if (nextLineText.trimmed().isEmpty())
         return true;
     PSyntaxState prevLineState = mDocument->getSyntaxState(line);
-    if (prevLineState->blockStarted == 0 && prevLineState->blockEnded==0)
+    if (prevLineState->blockStarted == 0 && prevLineState->blockEnded==0
+            && prevLineState->blockEvents.isEmpty())
         return false;
     return true;
 }
@@ -1536,7 +2398,8 @@ void QSynEdit::doSelectAll()
     auto action = finally([this](){
         endInternalChanges();
     });
-    setCaretAndSelection(caretXY(), fileBegin(), fileEnd());
+    setActiveSelectionMode(SelectionMode::Normal);
+    setCaretAndSelection(caretPos(), fileBegin(), fileEnd());
 }
 
 void QSynEdit::doComment()
@@ -1551,7 +2414,7 @@ void QSynEdit::doComment()
     int fromLine, toLine;
     origBlockBegin = selBegin();
     origBlockEnd = selEnd();
-    origCaret = caretXY();
+    origCaret = caretPos();
     calcEffectiveFromToLine(origBlockBegin,origBlockEnd, fromLine, toLine);
     QString lineCommentSymbol = mSyntaxer->lineCommentSymbol();
     int symbolLen = lineCommentSymbol.length();
@@ -1571,6 +2434,7 @@ void QSynEdit::doComment()
         if (i == origCaret.line)
             origCaret.ch+=symbolLen;
     }
+    setActiveSelectionMode(SelectionMode::Normal);
     setCaretAndSelection(origCaret, origBlockBegin, origBlockEnd);
     endEditing();
 }
@@ -1589,7 +2453,7 @@ void QSynEdit::doUncomment()
     int fromLine,toLine;
     origBlockBegin = selBegin();
     origBlockEnd = selEnd();
-    origCaret = caretXY();
+    origCaret = caretPos();
     calcEffectiveFromToLine(origBlockBegin,origBlockEnd, fromLine, toLine);
     for (int i = fromLine; i<= toLine; i++) {
         QString s = mDocument->getLine(i);
@@ -1618,6 +2482,7 @@ void QSynEdit::doUncomment()
             origCaret.ch = std::max(0, origCaret.ch-symbolLen);
         }
     }
+    setActiveSelectionMode(SelectionMode::Normal);
     setCaretAndSelection(origCaret,origBlockBegin,origBlockEnd);
     endEditing();
 }
@@ -1636,7 +2501,7 @@ void QSynEdit::doToggleComment()
 
     origBlockBegin = selBegin();
     origBlockEnd = selEnd();
-    origCaret = caretXY();
+    origCaret = caretPos();
     // Ignore the last line the cursor is placed on
     calcEffectiveFromToLine(origBlockBegin, origBlockEnd, fromLine, toLine);
     for (int i = fromLine; i<= toLine; i++) {
@@ -1703,13 +2568,20 @@ void QSynEdit::doMouseScroll(bool isDragging, int scrollX, int scrollY)
     Qt::MouseButtons buttons = qApp->mouseButtons();
     if (!buttons.testFlag(Qt::LeftButton))
         return;
-    QPoint iMousePos;
-    DisplayCoord coord;
+    QPoint mousePos = mapFromGlobal(QCursor::pos());
+    QPoint delta = mousePos - mMouseOrigin;
+    int glyphWidth = delta.x() < 0
+            ? mMouseDownPreviousGlyphWidth : mMouseDownNextGlyphWidth;
+    if (!isDragging && !selAvail()
+            && std::abs(delta.x()) < glyphWidth
+            && std::abs(delta.y()) < mTextHeight) {
+        mScrollTimer->singleShot(20,this,&QSynEdit::onScrollTimeout);
+        return;
+    }
+    VisualPos coord;
 
-    iMousePos = QCursor::pos();
-    iMousePos = mapFromGlobal(iMousePos);
-    coord = pixelsToNearestGlyphPos(iMousePos.x(), iMousePos.y());
-    coord.row = minMax(coord.row, 1, displayLineCount());
+    coord = pixelsToNearestGlyphPos(mousePos.x(), mousePos.y());
+    coord.y = minMax(coord.y, 0, (displayLineCount()-1) * mTextHeight);
     if (scrollX != 0) {
         int x;
         setLeftPos(leftPos() + scrollX * mMouseSelectionScrollSpeed);
@@ -1724,23 +2596,23 @@ void QSynEdit::doMouseScroll(bool isDragging, int scrollX, int scrollY)
         y = yposToRow(0);
         if (scrollY > 0)  // scrolling down?
             y+=mLinesInWindow - 1;
-        coord.row = minMax(y, 1, displayLineCount());
+        coord.y = minMax(y, 0, displayLineCount()-1) * mTextHeight;
     }
-    CharPos vCaret = displayToBufferPos(coord);
-    if ((mCaretX != vCaret.ch) || (mCaretY != vCaret.line)) {
+    CharPos caret = displayToBufferPos(coord);
+    if ((mCaretCh != caret.ch) || (mCaretLine != caret.line)) {
         // changes to line / column in one go
         beginInternalChanges();
         auto action = finally([this]{
             endInternalChanges();
         });
-        internalSetCaretXY(vCaret, false);
+        internalSetCaretPos(caret, false);
 
         // if MouseCapture is True we're changing selection. otherwise we're dragging
         if (isDragging) {
             internalSetSelBegin(mDragSelBeginSave);
             internalSetSelEnd(mDragSelEndSave);
         } else
-            internalSetSelEnd(caretXY());
+            internalSetSelEnd(caretPos());
 
     }
     if (isDragging) {
@@ -1758,12 +2630,12 @@ void QSynEdit::doUndoRedoInput(const QString &oldGlyph,
                              bool undo)
 {
     int changeLine = changeStartPos.line;
-    QString lineStr = mDocument->getLine(changeLine);
-    QString replacedStr = lineStr.mid(
+    QString lineText = mDocument->getLine(changeLine);
+    QString replacedStr = lineText.mid(
                 changeStartPos.ch,
                 changeEndPos.ch-changeStartPos.ch);
-    QString leftStr = lineStr.left(changeStartPos.ch);
-    QString rightStr = lineStr.mid(changeEndPos.ch);
+    QString leftStr = lineText.left(changeStartPos.ch);
+    QString rightStr = lineText.mid(changeEndPos.ch);
     QString restoredStr = leftStr+oldGlyph+rightStr;
     properSetLine(changeLine, restoredStr, true);
     if (undo) {
@@ -1783,15 +2655,94 @@ void QSynEdit::doUndoRedoInput(const QString &oldGlyph,
                     changeSelMode,
                     changeNumber);
     }
-    internalSetCaretXY(changeStartPos);
+    internalSetCaretPos(changeStartPos);
+}
+
+void QSynEdit::doUndoRedoContentReplacement(const PUndoItem &item, bool undo)
+{
+    QString currentContent = text();
+    mDocument->replaceContent(item->changeText()[0]);
+    if (undo) {
+        mRedoList->addRedo(ChangeReason::ReplaceContent,
+                           fileBegin(), fileBegin(), {currentContent},
+                           SelectionMode::Normal, item->changeNumber());
+    } else {
+        mUndoList->restoreChange(ChangeReason::ReplaceContent,
+                                 fileBegin(), fileBegin(), {currentContent},
+                                 SelectionMode::Normal, item->changeNumber());
+    }
+}
+
+CharPos QSynEdit::documentPositionForFoldCaret(const CharPos &pos) const
+{
+    PCodeBlock block = foldStartAtLine(pos.line);
+    if (block && block->collapsed && block->toCh >= 0
+            && pos.ch > mDocument->getLine(block->fromLine).length())
+        return CharPos{block->toCh + block->endDelimiterLength(), block->toLine};
+    return pos;
+}
+
+void QSynEdit::normalizeVirtualCaretForEditing()
+{
+    CharPos caret = documentPositionForFoldCaret(caretPos());
+    CharPos selBegin = documentPositionForFoldCaret(this->selBegin());
+    CharPos selEnd = documentPositionForFoldCaret(this->selEnd());
+    if (caret != caretPos() || selBegin != this->selBegin()
+            || selEnd != this->selEnd())
+        setCaretAndSelection(caret, selBegin, selEnd);
+}
+
+void QSynEdit::expandCollapsedFoldsForChange(const DocumentChange &change)
+{
+    int endLine = change.line + change.count - 1;
+    if (change.kind == DocumentChangeKind::Delete
+            || change.kind == DocumentChangeKind::Insert)
+        endLine++;
+    else if (change.kind == DocumentChangeKind::Move)
+        endLine = std::max(change.line, change.count);
+    CharPos changeBegin{change.startCh, change.line};
+    CharPos changeEnd{change.endCh, endLine};
+    const QVector<PCodeBlock> blocks = mCodeBlocks;
+    for (const PCodeBlock &block : blocks) {
+        if (!block->collapsed || block->unfinished)
+            continue;
+        CharPos blockBegin{0, block->fromLine};
+        CharPos blockEnd{mDocument->getLine(block->toLine).length(), block->toLine};
+        if (changeEnd < blockBegin || changeBegin > blockEnd)
+            continue;
+        if (change.wholeLine && change.line <= block->fromLine
+                && endLine >= block->toLine)
+            continue;
+        if (block->fromCh >= 0
+                && changeEnd <= CharPos{block->fromCh, block->fromLine})
+            continue;
+        if (block->toCh >= 0
+                && changeBegin >= CharPos{block->toCh + block->endDelimiterLength(), block->toLine}
+                && block->hadEndLineSuffix == foldEndLineVisible(block))
+            continue;
+
+        auto mapPosition = [&](const CharPos &pos) {
+            if (block->toCh >= 0 && pos.line == block->fromLine
+                    && pos.ch > mDocument->getLine(block->fromLine).length())
+                return CharPos{block->toCh + block->endDelimiterLength(), block->toLine};
+            return pos;
+        };
+        CharPos caret = mapPosition(caretPos());
+        CharPos selBegin = mapPosition(this->selBegin());
+        CharPos selEnd = mapPosition(this->selEnd());
+        uncollapse(block);
+        if (caret != caretPos() || selBegin != this->selBegin()
+                || selEnd != this->selEnd())
+            setCaretAndSelection(caret, selBegin, selEnd);
+    }
 }
 
 void QSynEdit::beginEditing()
 {
-    beginInternalChanges();
+    mDocument->beginUpdate();
     if (mEditingCount==0) {
         if (!mUndoing) {
-            mUndoList->beginBlock(caretXY(), mSelectionBegin, mSelectionEnd, mActiveSelectionMode);
+            mUndoList->beginBlock(caretPos(), mSelectionBegin, mSelectionEnd, mActiveSelectionMode);
         }
     }
     mEditingCount++;
@@ -1799,36 +2750,59 @@ void QSynEdit::beginEditing()
 
 void QSynEdit::endEditing()
 {
-    mEditingCount--;
-    Q_ASSERT(mEditingCount>=0);
-    if (mEditingCount==0) {
+    Q_ASSERT(mEditingCount>0);
+    if (mEditingCount==1) {
         if (!mUndoing)
-            mUndoList->endBlock(caretXY(), mSelectionBegin, mSelectionEnd, mActiveSelectionMode);
-        rescanCodeBlocks();
+            mUndoList->endBlock(caretPos(), mSelectionBegin, mSelectionEnd, mActiveSelectionMode);
+        // keep mEditingCount>0 while the document's outermost endUpdate emits
+        // contentChanged: it marks this view as the initiator, so the
+        // marker-style caret/selection shift in onDocumentContentChanged
+        // (meant for the OTHER views of a shared document) skips it
+        mDocument->endUpdate();
+        mEditingCount--;
+    } else {
+        mEditingCount--;
+        mDocument->endUpdate();
     }
-    endInternalChanges();
+}
+
+bool QSynEdit::foldEndLineVisible(const PCodeBlock &block) const
+{
+    return block && !block->unfinished && block->toCh >= 0
+            && block->toCh + block->endDelimiterLength() < mDocument->getLine(block->toLine).length();
+}
+
+bool QSynEdit::foldHasHiddenLines(const PCodeBlock &block) const
+{
+    if (!block || !block->collapsed)
+        return false;
+    int lastHidden = foldEndLineVisible(block) ? block->toLine - 1 : block->toLine;
+    return lastHidden > block->fromLine;
+}
+
+QString QSynEdit::foldDisplayText(const PCodeBlock &block, const QString &lineText) const
+{
+    if (!foldHasHiddenLines(block))
+        return QString();
+    if (foldEndLineVisible(block))
+        return "...";
+    if (block->kind == CodeBlockKind::Comment)
+        return "...*/";
+    return mSyntaxer->foldString(lineText);
 }
 
 QString QSynEdit::getDisplayStringAtLine(int line) const
 {
     QString s = mDocument->getLine(line);
-    PCodeBlock foldRange = foldStartAtLine(line);
-    if ((foldRange) && foldRange->collapsed) {
-        return s+mSyntaxer->foldString(s);
-    }
-    return s;
+    return s + foldDisplayText(foldStartAtLine(line), s);
 }
 
-void QSynEdit::onMaxLineWidthChanged()
-{
-    invalidate(); // repaint first, to update line widths
-    updateHScrollBarLater();
-}
-
-void QSynEdit::updateHScrollBarLater()
+void QSynEdit::updateHScrollBarLater() const
 {
     QEvent * event = new QEvent(UPDATE_HORIZONTAL_SCROLLBAR_EVENT);
-    qApp->postEvent(this,event);
+    // posting an event does not modify the object; this method is const so
+    // that const cache-filling paths (wrapLayout) can request the refresh
+    qApp->postEvent(const_cast<QSynEdit*>(this),event);
 }
 
 void QSynEdit::doDeletePrevChar()
@@ -1836,10 +2810,11 @@ void QSynEdit::doDeletePrevChar()
     if (mReadOnly || mDocument->empty())
         return ;
 
+    normalizeVirtualCaretForEditing();
     if (mActiveSelectionMode==SelectionMode::Column) {
         CharPos start=selBegin();
         CharPos end=selEnd();
-        if (!selAvail()) {
+        if (!hasSelContent()) {
             start.ch--;
             internalSetSelBegin(start);
             internalSetSelEnd(end);
@@ -1853,12 +2828,12 @@ void QSynEdit::doDeletePrevChar()
     }
     QString tempStr = lineText();
     int tempStrLen = tempStr.length();
-    CharPos caretBackup{caretXY()};
+    CharPos caretBackup{caretPos()};
     QStringList helper;
-    if (mCaretX > tempStrLen ) {
+    if (mCaretCh > tempStrLen ) {
         // only move caret one column
         return;
-    } else if (mCaretX == 0) {
+    } else if (mCaretCh == 0) {
         // join this line with the last line if possible
         doMergeWithPrevLine();
     } else {
@@ -1869,8 +2844,8 @@ void QSynEdit::doDeletePrevChar()
             PUndoItem undoItem = mUndoList->peekItem();
             if (undoItem &&
                     (undoItem->changeReason() ==ChangeReason::DeletePreviousChar
-                    && undoItem->changeStartPos().line == mCaretY
-                    && undoItem->changeStartPos().ch == mCaretX
+                    && undoItem->changeStartPos().line == mCaretLine
+                    && undoItem->changeStartPos().ch == mCaretCh
                     ))
                 lastDelText = undoItem->changeText()[0];
             else
@@ -1878,13 +2853,26 @@ void QSynEdit::doDeletePrevChar()
         }
 
         beginEditing();
-        int glyphIndex = mDocument->charToGlyphIndex(mCaretY,mCaretX);
+        int glyphIndex = mDocument->charToGlyphIndex(mCaretLine,mCaretCh);
         Q_ASSERT(glyphIndex>0);
-        int oldCaretX = mCaretX;
-        int newCaretX = mDocument->glyphStartChar(mCaretY, glyphIndex-1);
-        //qDebug()<<"delete last char:"<<oldCaretX<<newCaretX<<glyphIndex<<mCaretY;
+        int oldCaretX = mCaretCh;
+        int newCaretX = mDocument->glyphStartChar(mCaretLine, glyphIndex-1);
+        if (mOptions.testFlag(EditorOption::TabsToSpaces)
+                && tempStr[mCaretCh - 1] == ' ') {
+            int column = calcLogicalColumn(tempStr, mCaretCh, tabSize());
+            if (column > 0 && column % tabSize() == 0) {
+                int spaceCount = 0;
+                while (spaceCount < tabSize()
+                       && mCaretCh - spaceCount - 1 >= 0
+                       && tempStr[mCaretCh - spaceCount - 1] == ' ') {
+                    ++spaceCount;
+                }
+                newCaretX = mCaretCh - spaceCount;
+            }
+        }
+        //qDebug()<<"delete last char:"<<oldCaretX<<newCaretX<<glyphIndex<<mCaretLine;
         QString deletedGlyph = tempStr.mid(newCaretX, oldCaretX-newCaretX);
-        setCaretX(newCaretX);
+        setCaretCh(newCaretX);
         if (!shouldAddGroupBreak) {
             if (deletedGlyph.length() == 1) {
                 if (lastDelText.length()==1) {
@@ -1905,10 +2893,10 @@ void QSynEdit::doDeletePrevChar()
 
         helper.append(deletedGlyph);
         tempStr.remove(newCaretX, oldCaretX-newCaretX);
-        properSetLine(mCaretY, tempStr, true);
+        properSetLine(mCaretLine, tempStr, true);
         if (shouldAddGroupBreak)
             addGroupUndoBreak();
-        addChangeToUndo(ChangeReason::DeletePreviousChar, caretXY(), caretBackup, helper,
+        addChangeToUndo(ChangeReason::DeletePreviousChar, caretPos(), caretBackup, helper,
                         mActiveSelectionMode);
         endEditing();
     }
@@ -1922,10 +2910,11 @@ void QSynEdit::doDeleteCurrentChar()
     if (mReadOnly || mDocument->empty())
         return;
 
+    normalizeVirtualCaretForEditing();
     if (mActiveSelectionMode==SelectionMode::Column) {
         CharPos start=selBegin();
         CharPos end=selEnd();
-        if (!selAvail()) {
+        if (!hasSelContent()) {
             end.ch++;
             internalSetSelBegin(start);
             internalSetSelEnd(end);
@@ -1941,17 +2930,17 @@ void QSynEdit::doDeleteCurrentChar()
         updateLastCaretX();
         QString tempStr = lineText();
         int tempStrLen = tempStr.length();
-        if (mCaretX>tempStrLen) {
+        if (mCaretCh>tempStrLen) {
             return;
-        } else if (mCaretX < tempStrLen) {
+        } else if (mCaretCh < tempStrLen) {
             QString lastDelText;
             bool shouldAddGroupBreak = false;
             if (!mUndoing && mOptions.testFlag(EditorOption::GroupUndo)) {
                 PUndoItem undoItem = mUndoList->peekItem();
                 if (undoItem &&
                         (undoItem->changeReason() ==ChangeReason::DeleteChar
-                        && undoItem->changeStartPos().line == mCaretY
-                        && undoItem->changeStartPos().ch == mCaretX
+                        && undoItem->changeStartPos().line == mCaretLine
+                        && undoItem->changeStartPos().ch == mCaretCh
                         )) {
                     lastDelText = undoItem->changeText()[0];
                 } else
@@ -1959,7 +2948,18 @@ void QSynEdit::doDeleteCurrentChar()
             }
 
             beginEditing();
-            QString deletedGlyph = mDocument->glyphAt(mCaretY, mCaretX);
+            QString deletedGlyph = mDocument->glyphAt(mCaretLine, mCaretCh);
+            if (mOptions.testFlag(EditorOption::TabsToSpaces)
+                    && tempStr[mCaretCh] == ' '
+                    && calcLogicalColumn(tempStr, mCaretCh, tabSize()) % tabSize() == 0) {
+                int spaceCount = 0;
+                while (spaceCount < tabSize()
+                       && mCaretCh + spaceCount < tempStrLen
+                       && tempStr[mCaretCh + spaceCount] == ' ') {
+                    ++spaceCount;
+                }
+                deletedGlyph = tempStr.mid(mCaretCh, spaceCount);
+            }
             if (!shouldAddGroupBreak) {
                 if (deletedGlyph.length() == 1) {
                     if (lastDelText.length()==1) {
@@ -1980,14 +2980,14 @@ void QSynEdit::doDeleteCurrentChar()
 
             // delete char
             helper.append(deletedGlyph);
-            newCaret.ch = mCaretX + deletedGlyph.length();
-            newCaret.line = mCaretY;
-            tempStr.remove(mCaretX, deletedGlyph.length());
-            properSetLine(mCaretY, tempStr, true);
+            newCaret.ch = mCaretCh + deletedGlyph.length();
+            newCaret.line = mCaretLine;
+            tempStr.remove(mCaretCh, deletedGlyph.length());
+            properSetLine(mCaretLine, tempStr, true);
             if (!mUndoing) {
                 if (shouldAddGroupBreak)
                     addGroupUndoBreak();
-                addChangeToUndo(ChangeReason::DeleteChar, caretXY(), newCaret,
+                addChangeToUndo(ChangeReason::DeleteChar, caretPos(), newCaret,
                       helper, mActiveSelectionMode);
             }
             endEditing();
@@ -2002,19 +3002,19 @@ void QSynEdit::doMergeWithNextLine()
 {
     if (mActiveSelectionMode != SelectionMode::Normal)
         return;
-    if (mCaretY+1 < mDocument->count()) {
-        CharPos newCaret{0, mCaretY+1};
-        QString currentLineText = mDocument->getLine(mCaretY);
+    if (mCaretLine+1 < mDocument->count()) {
+        CharPos newCaret{0, mCaretLine+1};
+        QString currentLineText = mDocument->getLine(mCaretLine);
         beginEditing();
-        QString nextLineText = mDocument->getLine(mCaretY+1);
+        QString nextLineText = mDocument->getLine(mCaretLine+1);
         QString newString = currentLineText + nextLineText;
-        if (shouldDeleteNextLine(mCaretY, currentLineText, nextLineText)) {
-            properDeleteLine(mCaretY + 1, false);
+        if (shouldDeleteNextLine(mCaretLine, currentLineText, nextLineText)) {
+            properDeleteLine(mCaretLine + 1, false);
         } else {
-            properDeleteLine(mCaretY, false);
+            properDeleteLine(mCaretLine, false);
         }
-        properSetLine(mCaretY, newString, true);
-        addChangeToUndo(ChangeReason::MergeWithNextLine, caretXY(), newCaret,
+        properSetLine(mCaretLine, newString, true);
+        addChangeToUndo(ChangeReason::MergeWithNextLine, caretPos(), newCaret,
                         QStringList{}, mActiveSelectionMode);
         endEditing();
     }
@@ -2024,19 +3024,19 @@ void QSynEdit::doMergeWithPrevLine()
 {
     if (mActiveSelectionMode!=SelectionMode::Normal)
         return;
-    if (mCaretY > 0) {
-        CharPos caretBackup{caretXY()};
+    if (mCaretLine > 0) {
+        CharPos caretBackup{caretPos()};
         QString tempStr = lineText();
         beginEditing();
-        QString lastLine = mDocument->getLine(mCaretY-1);
-        if (shouldDeleteNextLine(mCaretY-1, lastLine, tempStr)) {
-            properDeleteLine(mCaretY, false);
+        QString lastLine = mDocument->getLine(mCaretLine-1);
+        if (shouldDeleteNextLine(mCaretLine-1, lastLine, tempStr)) {
+            properDeleteLine(mCaretLine, false);
         } else {
-            properDeleteLine(mCaretY-1, false);
+            properDeleteLine(mCaretLine-1, false);
         }
-        properSetLine(mCaretY-1, lastLine+tempStr, true);
-        setCaretXY(CharPos{(int)lastLine.length(), mCaretY - 1});
-        addChangeToUndo(ChangeReason::MergeWithPrevLine, caretXY(), caretBackup, QStringList{},
+        properSetLine(mCaretLine-1, lastLine+tempStr, true);
+        setCaretPos(CharPos{(int)lastLine.length(), mCaretLine - 1});
+        addChangeToUndo(ChangeReason::MergeWithPrevLine, caretPos(), caretBackup, QStringList{},
                         mActiveSelectionMode);
         endEditing();
     }
@@ -2047,13 +3047,13 @@ void QSynEdit::doDeleteCurrentToken()
 {
     if (mReadOnly || mDocument->empty())
         return;
-    if (mCaretX>lineText().length())
+    if (mCaretCh>lineText().length())
         return;
-    CharPos pos{caretXY()};
+    CharPos pos{caretPos()};
     int start;
     QString token;
     PTokenAttribute attr;
-    if (getTokenAttriAtRowCol(pos, token, start, attr)) {
+    if (getTokenAttr(pos, token, start, attr)) {
         if (!token.isEmpty()) {
             CharPos wordStart{start, pos.line};
             CharPos wordEnd{start+(int)token.length(), pos.line};
@@ -2066,20 +3066,20 @@ void QSynEdit::doDeleteToEOL()
 {
     if (mReadOnly || mDocument->empty())
         return;
-    if (mCaretX>lineText().length())
+    if (mCaretCh>lineText().length())
         return;
 
-    doDeleteText(caretXY(),CharPos{(int)lineText().length(),mCaretY},SelectionMode::Normal);
+    doDeleteText(caretPos(),CharPos{(int)lineText().length(),mCaretLine},SelectionMode::Normal);
 }
 
 void QSynEdit::doDeleteToWordStart()
 {
     if (mReadOnly || mDocument->empty())
         return;
-    if (mCaretX>lineText().length()+1)
+    if (mCaretCh>lineText().length()+1)
         return;
 
-    CharPos end = caretXY();
+    CharPos end = caretPos();
     CharPos start = getTokenBegin(end);
     if (start==end)
         start = prevWordEnd(end);
@@ -2091,10 +3091,10 @@ void QSynEdit::doDeleteToWordEnd()
 {
     if (mReadOnly || mDocument->empty())
         return;
-    if (mCaretX>lineText().length()+1)
+    if (mCaretCh>lineText().length()+1)
         return;
 
-    CharPos start = caretXY();
+    CharPos start = caretPos();
     CharPos end = getTokenEnd(start);
     if (start.isValid() && end.isValid())
         doDeleteText(start,end,SelectionMode::Normal);
@@ -2104,11 +3104,11 @@ void QSynEdit::doDeleteCurrentTokenAndTralingSpaces()
 {
     if (mReadOnly || mDocument->empty())
         return;
-    if (mCaretX>lineText().length()+1)
+    if (mCaretCh>lineText().length()+1)
         return;
 
-    CharPos start = getTokenBegin(caretXY());
-    CharPos end = nextWordBegin(caretXY());
+    CharPos start = getTokenBegin(caretPos());
+    CharPos end = nextWordBegin(caretPos());
     if (start.isValid() && end.isValid())
         doDeleteText(start,end,SelectionMode::Normal);
 }
@@ -2117,20 +3117,20 @@ void QSynEdit::doDeleteFromBOL()
 {
     if (mReadOnly || mDocument->empty())
         return;
-    doDeleteText(CharPos{0,mCaretY},caretXY(),SelectionMode::Normal);
+    doDeleteText(CharPos{0,mCaretLine},caretPos(),SelectionMode::Normal);
 }
 
 void QSynEdit::doDeleteCurrentLine()
 {
     if (mReadOnly || mDocument->empty())
         return;
-//    PCodeFoldingRange foldRange=foldStartAtLine(mCaretY);
+//    PCodeFoldingRange foldRange=foldStartAtLine(mCaretLine);
 //    if (foldRange && foldRange->collapsed)
 //        return;
     beginEditing();
     if (selAvail())
-        internalSetSelBegin(caretXY());
-    int oldCaretY = mCaretY;
+        internalSetSelBegin(caretPos());
+    int oldCaretY = mCaretLine;
     bool isLastLine = (oldCaretY >= mDocument->count() - 1);
     bool isFirstLine = (oldCaretY == 0);
     CharPos startPos;
@@ -2154,16 +3154,16 @@ void QSynEdit::doDeleteCurrentLine()
     doDeleteText(startPos, endPos, SelectionMode::Normal);
     endEditing();
     if (isLastLine) {
-        setCaretXY(fileEnd());
+        setCaretPos(fileEnd());
     } else
-        setCaretXY(lineBegin(oldCaretY));
+        setCaretPos(lineBegin(oldCaretY));
 }
 
 void QSynEdit::doDuplicate()
 {
     if (mReadOnly)
         return;
-    if (selAvail()) {
+    if (hasSelContent()) {
         doDuplicateSelection();
     } else {
         doDuplicateCurrentLine();
@@ -2174,7 +3174,7 @@ void QSynEdit::doDuplicateSelection()
 {
     if (mReadOnly)
         return;
-    if (!selAvail())
+    if (!hasSelContent())
         return;
     //CharPos beginPos = selBegin();
     CharPos endPos = selEnd();
@@ -2184,36 +3184,48 @@ void QSynEdit::doDuplicateSelection()
     doInsertTextByNormalMode(endPos,selContent());
     mOptions = oldOptions;
     CharPos newSelBegin{endPos};
-    CharPos newSelEnd{caretXY()};
+    CharPos newSelEnd{caretPos()};
+    setActiveSelectionMode(SelectionMode::Normal);
     setCaretAndSelection(newSelEnd, newSelBegin, newSelEnd);
     endEditing();
 }
 
 void QSynEdit::doSelectLine()
 {
-    CharPos ptBegin{0,mCaretY};
-    CharPos ptEnd;
-    if (mCaretY==mDocument->count()-1)
-        ptEnd = CharPos{(int)lineText().length(),mCaretY};
+    CharPos blockBegin{0,mCaretLine};
+    CharPos blockEnd;
+    if (mCaretLine==mDocument->count()-1)
+        blockEnd = CharPos{(int)lineText().length(),mCaretLine};
     else
-        ptEnd = CharPos{0,mCaretY+1};
-    setCaretAndSelection(ptBegin,ptBegin,ptEnd);
+        blockEnd = CharPos{0,mCaretLine+1};
+    setActiveSelectionMode(SelectionMode::Normal);
+    setCaretAndSelection(blockBegin,blockBegin,blockEnd);
 }
 
-CharPos QSynEdit::ensureCharPosValid(const CharPos &coord) const
+CharPos QSynEdit::ensureCharPosValid(const CharPos &pos) const
 {
-    int nMaxX;
-    CharPos value = coord;
+    int maxX;
+    CharPos value = pos;
     if (value.line >= mDocument->count())
         return fileEnd();
     if (value.line < 0)
         return fileBegin();
     if (mActiveSelectionMode!=SelectionMode::Column) {
-        nMaxX = mDocument->getLine(value.line).length();
-        value.ch = std::min(value.ch, nMaxX);
+        maxX = mDocument->getLine(value.line).length();
+        value.ch = std::min(value.ch, maxX);
     }
     value.ch = std::max(value.ch,0);
     value.ch = mDocument->charToGlyphStartChar(value.line, value.ch);
+    return value;
+}
+
+CharPos QSynEdit::ensureCaretPosValid(const CharPos &pos) const
+{
+    CharPos value = ensureCharPosValid(pos);
+    PCodeBlock block = foldStartAtLine(value.line);
+    if (foldHasHiddenLines(block) && !foldEndLineVisible(block)
+            && pos.ch > value.ch)
+        value.ch = getDisplayStringAtLine(value.line).length();
     return value;
 }
 
@@ -2222,11 +3234,11 @@ void QSynEdit::doDuplicateCurrentLine()
     if (!mReadOnly) {
         beginEditing();
         QString s = lineText();
-        properInsertLine(mCaretY+1, lineText(), true);
+        properInsertLine(mCaretLine+1, lineText(), true);
         addChangeToUndo(ChangeReason::DuplicateLine,
-                        caretXY(),
-                        CharPos{0,mCaretY+1}, QStringList(), SelectionMode::Normal);
-        setCaretY(mCaretY+1);
+                        caretPos(),
+                        CharPos{0,mCaretLine+1}, QStringList(), SelectionMode::Normal);
+        setCaretLine(mCaretLine+1);
         endEditing();
     }
 }
@@ -2240,7 +3252,7 @@ void QSynEdit::doMoveSelUp()
     CharPos origBlockEnd = selEnd();
     calcEffectiveFromToLine(origBlockBegin, origBlockEnd, fromLine, toLine);
     if (!mReadOnly && (!mDocument->empty()) && (fromLine > 0)) {
-        CharPos oldCaret = caretXY();
+        CharPos oldCaret = caretPos();
         beginEditing();
         // Move line above selection to below selection
         properMoveLine(fromLine-1, toLine, true);
@@ -2287,7 +3299,7 @@ void QSynEdit::doMoveSelDown()
     CharPos origBlockEnd = selEnd();
     calcEffectiveFromToLine(origBlockBegin, origBlockEnd, fromLine, toLine);
     if (!mReadOnly && (!mDocument->empty()) && (toLine+1 < mDocument->count())) {
-        CharPos oldCaret = caretXY();
+        CharPos oldCaret = caretPos();
         beginEditing();
 
         // Move line below selection to above selection
@@ -2323,29 +3335,38 @@ void QSynEdit::doMoveSelDown()
     }
 }
 
-void QSynEdit::internalClearAll()
+void QSynEdit::resetEditState()
 {
-    beginEditing();
-    setCaretXY(fileBegin());
+    // reset view/edit state only; document content is replaced by the caller
+    setCaretPos(fileBegin());
+    // the pending content replacement is not an edit: the anchor must not
+    // be marker-shifted by its change set
+    mAnchorResetPending = true;
+    mTopLine = 0;
+    mTopSegment = 0;
+    mPendingTopLine = -1;
+    mPendingTopSegment = 0;
+    mPendingTopChangeIndex = 0;
+    mStateFlags.setFlag(StateFlag::EnsureCaretVisible, false);
+    mStateFlags.setFlag(StateFlag::EnsureCaretVisibleForceMiddle, false);
     mCodeBlocks.clear();
-    mDocument->clear();
-    reparseDocument();
     setModified(false);
     clearUndo();
-    endEditing();
 }
 
 void QSynEdit::doClearAll()
 {
-    int oldCount = mDocument->count();
-    internalClearAll();
-    emit linesDeleted(0, oldCount-1);
+    beginEditing();
+    resetEditState();
+    mDocument->clear();
+    endEditing();
 }
 
 void QSynEdit::doBreakLine()
 {
     if (mReadOnly)
         return;
+    normalizeVirtualCaretForEditing();
     if (!mUndoing)
         beginEditing();
     auto action = finally([this] {
@@ -2353,59 +3374,57 @@ void QSynEdit::doBreakLine()
             endEditing();
     });
     QString helper;
-    if (selAvail()) {
+    if (hasSelContent()) {
         helper = selText();
         doDeleteSelection();
     }
 
     QString temp = lineText();
-//    if (mCaretX>lineText().length()) {
-//        PCodeFoldingRange foldRange = foldStartAtLine(mCaretY);
+//    if (mCaretCh>lineText().length()) {
+//        PCodeFoldingRange foldRange = foldStartAtLine(mCaretLine);
 //        if ((foldRange) && foldRange->collapsed) {
 //            QString s = temp+mSyntaxer->foldString(temp);
-//            if (mCaretX >= s.length()) {
+//            if (mCaretCh >= s.length()) {
 //                if (!mUndoing) {
 //                    addCaretToUndo();
 //                    addSelectionToUndo();
 //                }
-//                mCaretY=foldRange->toLine;
-//                if (mCaretY>=mDocument->count()) {
-//                    mCaretY=mDocument->count()-1;
+//                mCaretLine=foldRange->toLine;
+//                if (mCaretLine>=mDocument->count()) {
+//                    mCaretLine=mDocument->count()-1;
 //                }
 //                temp = lineText();
-//                mCaretX=temp.length();
+//                mCaretCh=temp.length();
 //            }
 //        }
 //    }
 
-    PTokenAttribute Attr;
-
     // This is sloppy, but the Right Thing would be to track the column of markers
     // too, so they could be moved depending on whether they are after the caret...
-    QString leftLineText = lineText().mid(0, mCaretX);
-    QString rightLineText = lineText().mid(mCaretX);
+    QString leftLineText = lineText().mid(0, mCaretCh);
+    QString rightLineText = lineText().mid(mCaretCh);
     if (!mUndoing)
-        addChangeToUndo(ChangeReason::LineBreak, caretXY(), caretXY(), QStringList(rightLineText),
+        addChangeToUndo(ChangeReason::LineBreak, caretPos(), caretPos(), QStringList(rightLineText),
               SelectionMode::Normal);
     bool notInComment=true;
     QString trimmedleftLineText=trimLeft(leftLineText);
-    startParseLine(mSyntaxer.get(), mCaretY, trimmedleftLineText);
+    startParseLine(mSyntaxer.get(), mCaretLine, trimmedleftLineText);
     int indentSpaces = 0;
     if (!mUndoing
             && mSyntaxer->language() == ProgrammingLanguage::CPP
             && mSyntaxer->getToken()=="else"
-            && shouldRecalcIndent(mCaretY)) {
-        indentSpaces = calcIndentSpaces(mCaretY,
+            && shouldRecalcIndent(mCaretLine)) {
+        indentSpaces = calcIndentSpaces(mCaretLine,
                                         trimmedleftLineText,true
                                         );
         QString indentSpacesForLeftLineText = genSpaces(indentSpaces);
         leftLineText = indentSpacesForLeftLineText + trimmedleftLineText;
     }
-    bool insertAfter = shouldInsertAfterCurrentLine(mCaretY, leftLineText, rightLineText, false);
+    bool insertAfter = shouldInsertAfterCurrentLine(mCaretLine, leftLineText, rightLineText);
     if (insertAfter)
-        properSetLine(mCaretY, leftLineText, false);
+        properSetLine(mCaretLine, leftLineText, false);
     else
-        properInsertLine(mCaretY,leftLineText,false);
+        properInsertLine(mCaretLine,leftLineText,false);
 
 
     notInComment = !mSyntaxer->isCommentNotFinished(
@@ -2414,17 +3433,17 @@ void QSynEdit::doBreakLine()
                 mSyntaxer->getState());
 
     indentSpaces = 0;
-    if (shouldRecalcIndent(mCaretY+1)) {
+    if (shouldRecalcIndent(mCaretLine+1)) {
         rightLineText=trimLeft(rightLineText);
-        indentSpaces = calcIndentSpaces(mCaretY+1,
+        indentSpaces = calcIndentSpaces(mCaretLine+1,
                                         rightLineText,true
                                             );
     }
     QString indentSpacesForRightLineText = genSpaces(indentSpaces);
     if (insertAfter)
-        properInsertLine(mCaretY+1, indentSpacesForRightLineText+rightLineText, true);
+        properInsertLine(mCaretLine+1, indentSpacesForRightLineText+rightLineText, true);
     else
-        properSetLine(mCaretY+1, indentSpacesForRightLineText+rightLineText, true);
+        properSetLine(mCaretLine+1, indentSpacesForRightLineText+rightLineText, true);
 
     if (!mUndoing) {
         //insert new line in middle of "/*" and "*/"
@@ -2433,25 +3452,25 @@ void QSynEdit::doBreakLine()
                 && ( leftLineText.trimmed().endsWith(syntaxer()->blockCommentBeginSymbol())
                      && rightLineText.trimmed().startsWith(syntaxer()->blockCommentEndSymbol())
                  )) {
-            indentSpaces = calcIndentSpaces(mCaretY+1, "" , mOptions.testFlag(EditorOption::AutoIndent));
+            indentSpaces = calcIndentSpaces(mCaretLine+1, "" , mOptions.testFlag(EditorOption::AutoIndent));
             indentSpacesForRightLineText = genSpaces(indentSpaces);
-            properInsertLine(mCaretY+1, indentSpacesForRightLineText ,false);
-            addChangeToUndo(ChangeReason::LineBreak, caretXY(), caretXY(), QStringList(),
+            properInsertLine(mCaretLine+1, indentSpacesForRightLineText ,true);
+            addChangeToUndo(ChangeReason::LineBreak, caretPos(), caretPos(), QStringList(),
                     SelectionMode::Normal);
         }
         //insert new line in middle of "{" and "}"
         if (notInComment &&
                 ( leftLineText.trimmed().endsWith('{') && rightLineText.trimmed().startsWith('}')
                  )) {
-            indentSpaces = calcIndentSpaces(mCaretY+1, "" , mOptions.testFlag(EditorOption::AutoIndent)
+            indentSpaces = calcIndentSpaces(mCaretLine+1, "" , mOptions.testFlag(EditorOption::AutoIndent)
                                                                    && notInComment);
             indentSpacesForRightLineText = genSpaces(indentSpaces);
-            properInsertLine(mCaretY+1, indentSpacesForRightLineText, false);
-            addChangeToUndo(ChangeReason::LineBreak, caretXY(), caretXY(), QStringList(),
+            properInsertLine(mCaretLine+1, indentSpacesForRightLineText, true);
+            addChangeToUndo(ChangeReason::LineBreak, caretPos(), caretPos(), QStringList(),
                     SelectionMode::Normal);
         }
     }
-    setCaretXY(CharPos{(int)indentSpacesForRightLineText.length(),mCaretY + 1});
+    setCaretPos(CharPos{(int)indentSpacesForRightLineText.length(),mCaretLine + 1});
     updateLastCaretX();
 }
 
@@ -2463,14 +3482,13 @@ void QSynEdit::doTabKey()
         return;
     }
     beginEditing();
-    if (selAvail()) {
+    if (hasSelContent()) {
         doDeleteSelection();
     }
     QString spaces;
     if (mOptions.testFlag(EditorOption::TabsToSpaces)) {
-        int left = charToGlyphLeft(mCaretY,mCaretX);
-        int i = std::ceil( (tabWidth() - (left) % tabWidth() ) / (float) tabSize());
-        spaces = QString(i,' ');
+        int column = calcLogicalColumn(getDisplayStringAtLine(mCaretLine), mCaretCh, tabSize());
+        spaces = QString(tabSize() - column % tabSize(), ' ');
     } else {
         spaces = '\t';
     }
@@ -2492,42 +3510,42 @@ bool QSynEdit::canDoBlockIndent() const
     if (selAvail())
         return true;
 
-    if (caretY()<0 || caretY() >= mDocument->count()) {
+    if (caretLine()<0 || caretLine() >= mDocument->count()) {
         return false;
     }
 
-    QString s = mDocument->getLine(caretY()).left(caretX());
+    QString s = mDocument->getLine(caretLine()).left(caretCh());
     return (s.trimmed().isEmpty());
 }
 
 QRect QSynEdit::calculateCaretRect() const
 {
-    DisplayCoord coord = displayXY();
+    VisualPos coord = displayXY();
     if (!mInputPreeditString.isEmpty()) {
-        QString sLine = lineText().left(mCaretX)
+        QString lineTextWithPreedit = lineText().left(mCaretCh)
                 + mInputPreeditString
-                + lineText().mid(mCaretX);
-        if (sLine == mGlyphPostionCacheForInputMethod.str)  {
-            int glyphIdx = searchForSegmentIdx(mGlyphPostionCacheForInputMethod.glyphCharList,sLine.length(),mCaretX+mInputPreeditString.length());
+                + lineText().mid(mCaretCh);
+        if (lineTextWithPreedit == mGlyphPostionCacheForInputMethod.str)  {
+            int glyphIdx = searchForSegmentIdx(mGlyphPostionCacheForInputMethod.glyphCharList,lineTextWithPreedit.length(),mCaretCh+mInputPreeditString.length());
             coord.x = segmentIntervalStart(mGlyphPostionCacheForInputMethod.glyphPositionList,mGlyphPostionCacheForInputMethod.strWidth, glyphIdx);
         } else
-            coord.x = charToGlyphLeft(mCaretY, sLine, mCaretX+mInputPreeditString.length());
+            coord.x = charToGlyphLeft(mCaretLine, lineTextWithPreedit, mCaretCh+mInputPreeditString.length());
     }
     int rows=1;
     if (mActiveSelectionMode == SelectionMode::Column) {
         int startRow = lineToRow(std::min(selBegin().line, selEnd().line));
         int endRow = lineToRow(std::max(selBegin().line, selEnd().line));
-        coord.row = startRow;
+        coord.y = startRow * mTextHeight;
         rows = endRow-startRow+1;
     }
     QPoint caretPos = displayCoordToPixels(coord);
     int caretWidth = mCharWidth;
-    if (mCaretY >= 0 && mCaretY < mDocument->count()
-            && mCaretX >=0 && mCaretX < mDocument->getLine(mCaretY).length()) {
-        int glyphIndex = mDocument->charToGlyphIndex(mCaretY, mCaretX);
-        caretWidth = mDocument->glyphWidth(mCaretY, glyphIndex);
+    if (mCaretLine >= 0 && mCaretLine < mDocument->count()
+            && mCaretCh >=0 && mCaretCh < mDocument->getLine(mCaretLine).length()) {
+        int glyphIndex = mDocument->charToGlyphIndex(mCaretLine, mCaretCh);
+        caretWidth = glyphWidth(mCaretLine, glyphIndex);
     }
-//    qDebug()<<"caret:"<<mCaretX<<mCaretY<<caretWidth;
+//    qDebug()<<"caret:"<<mCaretCh<<mCaretLine<<caretWidth;
     if (mActiveSelectionMode == SelectionMode::Column) {
         return QRect(caretPos.x(),caretPos.y(),caretWidth,
                      mTextHeight*(rows));
@@ -2539,58 +3557,58 @@ QRect QSynEdit::calculateCaretRect() const
 
 QRect QSynEdit::calculateInputCaretRect() const
 {
-    DisplayCoord coord = displayXY();
+    VisualPos coord = displayXY();
     QPoint caretPos = displayCoordToPixels(coord);
     int caretWidth=mCharWidth;
-    if (mCaretY >= 0 && mCaretY < mDocument->count()
-            && mCaretX >=0 && mCaretX < mDocument->getLine(mCaretY).length()) {
-        int glyphIndex = mDocument->charToGlyphIndex(mCaretY, mCaretX);
-        caretWidth = mDocument->glyphWidth(mCaretY, glyphIndex);
+    if (mCaretLine >= 0 && mCaretLine < mDocument->count()
+            && mCaretCh >=0 && mCaretCh < mDocument->getLine(mCaretLine).length()) {
+        int glyphIndex = mDocument->charToGlyphIndex(mCaretLine, mCaretCh);
+        caretWidth = glyphWidth(mCaretLine, glyphIndex);
     }
     return QRect(caretPos.x(),caretPos.y(),caretWidth,
                  mTextHeight);
 }
 
-void QSynEdit::computeCaret()
+void QSynEdit::computeCaret(const QPoint &point)
 {
-    QPoint iMousePos = QCursor::pos();
-    iMousePos = mapFromGlobal(iMousePos);
-    int x=iMousePos.x();
-    int y=iMousePos.y();
+    int x=point.x();
+    int y=point.y();
 
-    DisplayCoord vCaretNearestPos = pixelsToNearestGlyphPos(x, y);
-    vCaretNearestPos.row = minMax(vCaretNearestPos.row, 1, displayLineCount());
-    setCaretDisplayXY(vCaretNearestPos, false);
+    VisualPos caretNearestPos = pixelsToNearestGlyphPos(x, y);
+    caretNearestPos.y = minMax(caretNearestPos.y, 0,
+                               (displayLineCount()-1) * mTextHeight);
+    setCaretDisplayXY(caretNearestPos, false);
+    showCaret();
 }
 
 void QSynEdit::computeScroll(bool isDragging)
 {
-    QPoint iMousePos = QCursor::pos();
-    iMousePos = mapFromGlobal(iMousePos);
-    int x=iMousePos.x();
-    int y=iMousePos.y();
+    QPoint mousePos = QCursor::pos();
+    mousePos = mapFromGlobal(mousePos);
+    int x=mousePos.x();
+    int y=mousePos.y();
 
-    QRect iScrollBounds; // relative to the client area
+    QRect scrollBounds; // relative to the client area
     int dispX=2,dispY = 2;
     int left = mGutterWidth+frameWidth()+dispX;
     int top = frameWidth()+dispY;
-    iScrollBounds = QRect(left,
+    scrollBounds = QRect(left,
                           top,
                           clientWidth()-left-dispX,
                           clientHeight()-top-dispY);
 
     int scrollX,scrollY;
-    if (x < iScrollBounds.left())
-        scrollX = (x - iScrollBounds.left()) / mCharWidth - 1;
-    else if (x >= iScrollBounds.right())
-        scrollX = (x - iScrollBounds.right()) / mCharWidth + 1;
+    if (x < scrollBounds.left())
+        scrollX = (x - scrollBounds.left()) / mCharWidth - 1;
+    else if (x >= scrollBounds.right())
+        scrollX = (x - scrollBounds.right()) / mCharWidth + 1;
     else
         scrollX = 0;
 
-    if (y < iScrollBounds.top())
-        scrollY = (y - iScrollBounds.top()) / mTextHeight - 1;
-    else if (y >= iScrollBounds.bottom()) {
-        scrollY = (y - iScrollBounds.bottom()) / mTextHeight + 1;
+    if (y < scrollBounds.top())
+        scrollY = (y - scrollBounds.top()) / mTextHeight - 1;
+    else if (y >= scrollBounds.bottom()) {
+        scrollY = (y - scrollBounds.bottom()) / mTextHeight + 1;
     } else
         scrollY = 0;
 
@@ -2599,19 +3617,19 @@ void QSynEdit::computeScroll(bool isDragging)
 
 void QSynEdit::doBlockIndent()
 {
-    CharPos  oldCaretPos{caretXY()};
+    CharPos  oldCaretPos{caretPos()};
     CharPos  blockBegin, blockEnd;
     QStringList strToInsert;
     int endLine,newCaretX;
     QString spaces;
 
     // keep current selection detail
-    if (selAvail()) {
+    if (hasSelContent()) {
         blockBegin = selBegin();
         blockEnd = selEnd();
     } else {
-        blockBegin = caretXY();
-        blockEnd = caretXY();
+        blockBegin = caretPos();
+        blockEnd = caretPos();
     }
     // build text to insert
     if (blockEnd.ch == 0 && blockEnd.line != blockBegin.line) {
@@ -2620,9 +3638,9 @@ void QSynEdit::doBlockIndent()
     } else {
         endLine = blockEnd.line;
         if (mOptions.testFlag(EditorOption::TabsToSpaces))
-            newCaretX = caretX() + tabSize();
+            newCaretX = caretCh() + tabSize();
         else
-          newCaretX = caretX() + 1;
+          newCaretX = caretCh() + 1;
     }
     endLine = std::min(endLine, mDocument->count()-1);
     if (mOptions.testFlag(EditorOption::TabsToSpaces)) {
@@ -2632,18 +3650,18 @@ void QSynEdit::doBlockIndent()
     }
     beginEditing();
     for (int i = blockBegin.line; i<=endLine;i++) {
-        QString line=mDocument->getLine(i);
+        QString lineText=mDocument->getLine(i);
         addChangeToUndo(ChangeReason::Insert,
                 CharPos{0, i},
                 CharPos{(int)spaces.length(), i},
                 QStringList(),
                 SelectionMode::Normal);
-        if (line.isEmpty()) {
-            line = spaces;
+        if (lineText.isEmpty()) {
+            lineText = spaces;
         } else {
-            line = spaces+line;
+            lineText = spaces+lineText;
         }
-        properSetLine(i,line, i==endLine);
+        properSetLine(i,lineText, i==endLine);
     }
     //adjust caret and selection
     oldCaretPos.ch = newCaretX;
@@ -2668,14 +3686,14 @@ void QSynEdit::doBlockUnindent()
 
     CharPos blockBegin,blockEnd;
     // keep current selection detail
-    if (selAvail()) {
+    if (hasSelContent()) {
         blockBegin = selBegin();
         blockEnd = selEnd();
     } else {
-        blockBegin = caretXY();
-        blockEnd = caretXY();
+        blockBegin = caretPos();
+        blockEnd = caretPos();
     }
-    CharPos oldCaretPos = caretXY();
+    CharPos oldCaretPos = caretPos();
     int caretLineIndent = 0;
     beginEditing();
 
@@ -2685,16 +3703,16 @@ void QSynEdit::doBlockUnindent()
         endLine = blockEnd.line - 1;
     // build string to delete
     for (int i = blockBegin.line; i<= endLine;i++) {
-        QString line = mDocument->getLine(i);
-        if (line.isEmpty())
+        QString lineText = mDocument->getLine(i);
+        if (lineText.isEmpty())
             continue;
         int charsToDelete = 0;
-        if (line[0]=='\t') {
+        if (lineText[0]=='\t') {
             charsToDelete = 1;
         } else {
             while (charsToDelete < tabSize() &&
-                   charsToDelete < line.length() &&
-                   line[charsToDelete] == ' ')
+                   charsToDelete < lineText.length() &&
+                   lineText[charsToDelete] == ' ')
                 charsToDelete++;
         }
         if (charsToDelete == 0)
@@ -2705,12 +3723,12 @@ void QSynEdit::doBlockUnindent()
             lastLineIndent = charsToDelete;
         if (i==oldCaretPos.line)
             caretLineIndent = charsToDelete;
-        QString tempString = line.mid(charsToDelete);
+        QString tempString = lineText.mid(charsToDelete);
         properSetLine(i,tempString, i==endLine);
         addChangeToUndo(ChangeReason::Delete,
                 CharPos{0,i},
                 CharPos{charsToDelete,i},
-                QStringList(line.left(charsToDelete)),
+                QStringList(lineText.left(charsToDelete)),
                 SelectionMode::Normal);
     }
   // restore selection
@@ -2719,6 +3737,7 @@ void QSynEdit::doBlockUnindent()
     oldCaretPos.ch -= caretLineIndent;
     blockBegin.ch -= firstLineIndent;
     blockEnd.ch -= lastLineIndent;
+    setActiveSelectionMode(SelectionMode::Normal);
     setCaretAndSelection(oldCaretPos, blockBegin, blockEnd);
     endEditing();
 }
@@ -2730,32 +3749,32 @@ void QSynEdit::internalInputStr(const QString& inputStr)
         doSetSelText(inputStr);
         return;
     }
-    Q_ASSERT(validGlyphStart(caretXY()));
+    Q_ASSERT(validGlyphStart(caretPos()));
     beginEditing();
     QString s = lineText();
     QString replaceStr;
     QString newS;
     if (!mInserting) {
         int inputGlyphCounts = calcGlyphStartCharList(inputStr).length();
-        int currentGlyphIdx = mDocument->charToGlyphIndex(mCaretY, mCaretX);
-        if (currentGlyphIdx < mDocument->glyphCount(mCaretY)) {
-            int endDeleteGlyphIdx = std::min(currentGlyphIdx + inputGlyphCounts - 1, mDocument->glyphCount(mCaretY) - 1);
-            int replaceEnd = mDocument->glyphEndChar(mCaretY, endDeleteGlyphIdx);
-            replaceStr = s.mid(mCaretX, replaceEnd-mCaretX);
-            newS = s.left(mCaretX)+inputStr+s.mid(replaceEnd);
+        int currentGlyphIdx = mDocument->charToGlyphIndex(mCaretLine, mCaretCh);
+        if (currentGlyphIdx < mDocument->glyphCount(mCaretLine)) {
+            int endDeleteGlyphIdx = std::min(currentGlyphIdx + inputGlyphCounts - 1, mDocument->glyphCount(mCaretLine) - 1);
+            int replaceEnd = mDocument->glyphEndChar(mCaretLine, endDeleteGlyphIdx);
+            replaceStr = s.mid(mCaretCh, replaceEnd-mCaretCh);
+            newS = s.left(mCaretCh)+inputStr+s.mid(replaceEnd);
         }
     }
     if (replaceStr.isEmpty()) {
-        newS = s.left(mCaretX)+inputStr+s.mid(mCaretX);
+        newS = s.left(mCaretCh)+inputStr+s.mid(mCaretCh);
     }
-    properSetLine(mCaretY,newS,true);
+    properSetLine(mCaretLine,newS,true);
     addChangeToUndo(ChangeReason::Input,
-            CharPos{mCaretX, mCaretY},
-            CharPos{mCaretX+(int)inputStr.length(), mCaretY},
+            CharPos{mCaretCh, mCaretLine},
+            CharPos{mCaretCh+(int)inputStr.length(), mCaretLine},
             QStringList(replaceStr),
             SelectionMode::Normal
             );
-    setCaretX(mCaretX+inputStr.length());
+    setCaretCh(mCaretCh+inputStr.length());
     endEditing();
 }
 
@@ -2763,6 +3782,7 @@ void QSynEdit::doInputStr(const QString& s)
 {
     if (mReadOnly)
         return;
+    normalizeVirtualCaretForEditing();
     QString inputStr = s;
     for(int i=0;i<s.length();i++) {
         if (s[i]=='\r' || s[i]=='\n' || s[i]=='\0') {
@@ -2778,27 +3798,32 @@ void QSynEdit::doInputStr(const QString& s)
     }
 
     if (mActiveSelectionMode == SelectionMode::Column) {
-        if (mInserting == false && !selAvail()) {
-            //todo
-            //we can't use blockBegin()/blockEnd()
+        // column-mode input: perform the same replacement on every line
+        // (design doc 8.6)
+        if (!mInserting && !hasSelContent()) {
+            // overwrite mode at a column cursor: expand the selection to
+            // cover the chars to be overwritten on each line
             CharPos start=mSelectionBegin;
             CharPos end=mSelectionEnd;
             if (start.line > end.line )
                 std::swap(start,end);
-            start.ch++; // make sure we select a whole char in the start line
+            start.ch += inputStr.length();
             internalSetSelBegin(start);
             internalSetSelEnd(end);
         }
-    } else {
-        beginEditing();
+        doSetSelText(inputStr);
+        return;
+    }
+    beginEditing();
+    {
 
         if (inputStr.length()>1) {
             bool shouldAddBreak = true;
             if (!selAvail()) {
                 PUndoItem undoItem = mUndoList->peekItem();
                 if (undoItem && undoItem->changeReason()==ChangeReason::Input
-                        && undoItem->changeEndPos().line == mCaretY
-                        && undoItem->changeEndPos().ch == mCaretX
+                        && undoItem->changeEndPos().line == mCaretLine
+                        && undoItem->changeEndPos().ch == mCaretCh
                         && undoItem->changeEndPos().ch - undoItem->changeStartPos().ch>1) {
                     shouldAddBreak = false;
                 }
@@ -2811,14 +3836,14 @@ void QSynEdit::doInputStr(const QString& s)
             if (!selAvail()) {
                 PUndoItem undoItem = mUndoList->peekItem();
                 if (undoItem && undoItem->changeReason()==ChangeReason::Input) {
-                    if (undoItem->changeEndPos().line == mCaretY
-                        && undoItem->changeEndPos().ch == mCaretX
-                        && undoItem->changeStartPos().line == mCaretY
-                        && undoItem->changeStartPos().ch == mCaretX-1) {
-                        QString s = mDocument->getLine(mCaretY);
-                        int i=mCaretX-1;
-                        if (i>=0 && i<s.length())
-                            lastCh=s[i];
+                    if (undoItem->changeEndPos().line == mCaretLine
+                        && undoItem->changeEndPos().ch == mCaretCh
+                        && undoItem->changeStartPos().line == mCaretLine
+                        && undoItem->changeStartPos().ch == mCaretCh-1) {
+                        QString lineText = mDocument->getLine(mCaretLine);
+                        int i=mCaretCh-1;
+                        if (i>=0 && i<lineText.length())
+                            lastCh=lineText[i];
                     } else {
                         addGroupUndoBreak();
                     }
@@ -2840,8 +3865,8 @@ void QSynEdit::doInputStr(const QString& s)
                     addGroupUndoBreak();
                 }
                 internalInputStr(inputStr);
-                int oldCaretX=mCaretX - inputStr.length();
-                int oldCaretY=mCaretY;
+                int oldCaretX=mCaretCh - inputStr.length();
+                int oldCaretY=mCaretLine;
                 // auto indent
                 if (mActiveSelectionMode==SelectionMode::Normal
                         && shouldRecalcIndent(oldCaretY)
@@ -2849,17 +3874,17 @@ void QSynEdit::doInputStr(const QString& s)
 
                     //unindent if ':' at end of the line
                     if (inputStr == ":") {
-                        QString line = mDocument->getLine(oldCaretY);
-                        if (mCaretX == line.length()) {
-                            int indentSpaces = calcIndentSpaces(oldCaretY,line, true);
-                            if (indentSpaces != leftSpaces(line)) {
-                                QString newLine = genSpaces(indentSpaces) + trimLeft(line);
+                        QString lineText = mDocument->getLine(oldCaretY);
+                        if (mCaretCh == lineText.length()) {
+                            int indentSpaces = calcIndentSpaces(oldCaretY,lineText, true);
+                            if (indentSpaces != leftSpaces(lineText)) {
+                                QString newLine = genSpaces(indentSpaces) + trimLeft(lineText);
                                 properSetLine(oldCaretY,newLine,true);
-                                setCaretXY(CharPos{(int)newLine.length(),oldCaretY});
+                                setCaretPos(CharPos{(int)newLine.length(),oldCaretY});
                                 addChangeToUndo(ChangeReason::Delete,
                                         CharPos{0, oldCaretY},
-                                        CharPos{(int)line.length(), oldCaretY},
-                                        QStringList(line),
+                                        CharPos{(int)lineText.length(), oldCaretY},
+                                        QStringList(lineText),
                                         SelectionMode::Normal
                                         );
                                 addChangeToUndo(ChangeReason::Insert,
@@ -2871,17 +3896,17 @@ void QSynEdit::doInputStr(const QString& s)
                             }
                         }
                     } else if (inputStr == "*") {
-                        QString line = mDocument->getLine(oldCaretY);
-                        if (mCaretX == line.length()) {
-                            int indentSpaces = calcIndentSpaces(oldCaretY,line+"*", true);
-                            if (indentSpaces != leftSpaces(line)) {
-                                QString newLine = genSpaces(indentSpaces) + trimLeft(line);
+                        QString lineText = mDocument->getLine(oldCaretY);
+                        if (mCaretCh == lineText.length()) {
+                            int indentSpaces = calcIndentSpaces(oldCaretY,lineText+"*", true);
+                            if (indentSpaces != leftSpaces(lineText)) {
+                                QString newLine = genSpaces(indentSpaces) + trimLeft(lineText);
                                 properSetLine(oldCaretY,newLine, true);
-                                setCaretXY(CharPos{(int)newLine.length(), oldCaretY});
+                                setCaretPos(CharPos{(int)newLine.length(), oldCaretY});
                                 addChangeToUndo(ChangeReason::Delete,
                                         CharPos{0, oldCaretY},
-                                        CharPos{(int)line.length(), oldCaretY},
-                                        QStringList(line),
+                                        CharPos{(int)lineText.length(), oldCaretY},
+                                        QStringList(lineText),
                                         SelectionMode::Normal
                                         );
                                 addChangeToUndo(ChangeReason::Insert,
@@ -2902,7 +3927,7 @@ void QSynEdit::doInputStr(const QString& s)
                                 QString right = mDocument->getLine(oldCaretY).mid(oldCaretX);
                                 QString newLeft = genSpaces(indentSpaces);
                                 properSetLine(oldCaretY,newLeft+right, true);
-                                setCaretXY(CharPos{(int)newLeft.length(),oldCaretY});
+                                setCaretPos(CharPos{(int)newLeft.length(),oldCaretY});
                                 addChangeToUndo(ChangeReason::Delete,
                                         CharPos{0, oldCaretY},
                                         CharPos{(int)left.length(), oldCaretY},
@@ -2931,7 +3956,7 @@ void QSynEdit::doCutToClipboard()
     if (mReadOnly || mDocument->empty())
         return;
     beginEditing();
-    if (!selAvail()) {
+    if (!hasSelContent()) {
         doSelectLine();
     }
     internalDoCopyToClipboard(selText());
@@ -2941,12 +3966,12 @@ void QSynEdit::doCutToClipboard()
 
 void QSynEdit::doCopyToClipboard()
 {
-    bool selected=selAvail();
+    bool selected=hasSelContent();
     if (!selected)
         doSelectLine();
-    QString sText;
-    sText = selText();
-    internalDoCopyToClipboard(sText);
+    QString text;
+    text = selText();
+    internalDoCopyToClipboard(text);
 }
 
 void QSynEdit::internalDoCopyToClipboard(const QString &s)
@@ -2981,6 +4006,8 @@ void QSynEdit::endInternalChanges()
     endMergeCaretAndSelectionStatusChange();
     mPaintLock--;
     if (mPaintLock == 0 ) {
+        Q_ASSERT(!mDocument->inUpdate());
+        flushDeferredViewState();
         if (mStateFlags.testFlag(StateFlag::HScrollbarChanged)) {
             updateHScrollbar();
         }
@@ -2995,7 +4022,7 @@ void QSynEdit::endInternalChanges()
 void QSynEdit::beginMergeCaretAndSelectionStatusChange()
 {
     if (mMergeCaretStatusChangeLock == 0) {
-        mCaretBeforeMerging = caretXY();
+        mCaretBeforeMerging = caretPos();
         mSelBeginBeforeMerging = selBegin();
         mSelEndBeforeMerging = selEnd();
         mSelModeBeforeMerging = mActiveSelectionMode;
@@ -3008,9 +4035,9 @@ void QSynEdit::endMergeCaretAndSelectionStatusChange()
     --mMergeCaretStatusChangeLock;
     if (mMergeCaretStatusChangeLock == 0) {
         //ensureCaretVisible();
-        if (mCaretBeforeMerging.ch != mCaretX)
+        if (mCaretBeforeMerging.ch != mCaretCh)
             setStatusChanged(StatusChange::CaretX);
-        if (mCaretBeforeMerging.line != mCaretY)
+        if (mCaretBeforeMerging.line != mCaretLine)
             setStatusChanged(StatusChange::CaretY);
         CharPos selBeginNow = selBegin();
         CharPos selEndNow = selEnd();
@@ -3041,7 +4068,7 @@ PSyntaxState QSynEdit::calcSyntaxStateAtLine(int line, const QString &newLineTex
 
 void QSynEdit::invalidateAllNonTempLineWidth()
 {
-    mDocument->invalidateAllNonTempLineWidth();
+    invalidateAllLineMetrics();
 }
 
 int QSynEdit::calcLineAlignedTopPos(int currentValue, bool passFirstLine)
@@ -3104,35 +4131,58 @@ void QSynEdit::synFontChanged()
 
 void QSynEdit::updateLastCaretX()
 {
-    mLastCaretColumn = displayX();
+    mLastCaretX = displayX();
 }
 
 void QSynEdit::ensureCaretVisible(bool forceToMiddle)
 {
-    // Make sure Y is visible
-    int vCaretRow = displayY();
-    if (forceToMiddle) {
-        if ((vCaretRow-1) * mTextHeight < mTopPos
-                ||
-                vCaretRow * mTextHeight > mTopPos + clientHeight() )
-            setTopPos( (vCaretRow - (mLinesInWindow - 1) / 2-1) * mTextHeight);
-    } else {
-        if ((vCaretRow-1) * mTextHeight < mTopPos)
-            setTopPos((vCaretRow - 1) * mTextHeight);
-        else if (vCaretRow * mTextHeight > mTopPos + clientHeight() ) {
-            int value = calcLineAlignedTopPos(vCaretRow * mTextHeight - clientHeight(), true);
-            setTopPos(value);
-        } else
-            setTopPos(mTopPos);
-    }
-    // Make sure X is visible
-    if (mDocument->maxLineWidth()<0) {
-        if (forceToMiddle)
-            mStateFlags.setFlag(StateFlag::EnsureCaretVisibleForceMiddle, true);
-        else
-            mStateFlags.setFlag(StateFlag::EnsureCaretVisible, true);
+    if (mDocument->inUpdate()) {
+        // The row index is stale until contentChanged; the outermost
+        // endInternalChanges resolves the last requested visibility intent.
+        mStateFlags.setFlag(StateFlag::EnsureCaretVisible, !forceToMiddle);
+        mStateFlags.setFlag(StateFlag::EnsureCaretVisibleForceMiddle, forceToMiddle);
         return;
     }
+    // Make sure Y is visible. Visibility is judged by RETREATING from the
+    // caret toward the anchor instead of walking forward from it: mid-batch
+    // the row index does not know just-inserted lines yet, so a forward walk
+    // can fail to reach the caret and misjudge it as below the window.
+    // Retreating from the caret only crosses lines at or below it, which the
+    // index already covers (prevVisibleLine clamps out-of-range lines).
+    int segment, x;
+    charToSegmentCoord(mCaretLine, mCaretCh, segment, x);
+    // above the window: the anchor is always a visible position, so a plain
+    // (line, segment) comparison is exact
+    bool caretAbove = (mCaretLine < mTopLine)
+            || (mCaretLine == mTopLine && segment < mTopSegment);
+    int l = mCaretLine, s = segment;
+    int steps = 0;
+    while (steps < mLinesInWindow - 1
+           && (l != mTopLine || s != mTopSegment)
+           && retreatLineSegment(l, s))
+        steps++;
+    bool caretVisible = !caretAbove && l == mTopLine && s == mTopSegment;
+    if (forceToMiddle) {
+        if (!caretVisible) {
+            // anchor = the caret's segment retreated by half a window
+            int l2 = mCaretLine, s2 = segment;
+            for (int i = 0; i < (mLinesInWindow - 1) / 2; i++)
+                if (!retreatLineSegment(l2, s2))
+                    break;
+            setTopLineSegment(l2, s2);
+        }
+    } else {
+        if (caretAbove) {
+            // above the window: the caret's segment becomes the top
+            setTopLineSegment(mCaretLine, segment);
+        } else if (!caretVisible) {
+            // below the window: (l, s) is the caret's segment retreated by a
+            // window minus one (caret lands on the last full row)
+            setTopLineSegment(l, s);
+        }
+    }
+    // Make sure X is visible. This depends on the caret layout, not on
+    // whether the longest line in the document is currently known.
     int visibleX = displayX();
     if (visibleX < leftPos()) {
         if (viewWidth() / 3 >visibleX)
@@ -3158,58 +4208,49 @@ void QSynEdit::scrollWindow(int dx, int dy)
     verticalScrollBar()->setValue(ny);
 }
 
-void QSynEdit::setCaretDisplayXY(const DisplayCoord &aPos, bool ensureCaretVisible)
+void QSynEdit::setCaretDisplayXY(const VisualPos &pos, bool ensureCaretVisible)
 {
     beginInternalChanges();
-    internalSetCaretXY(displayToBufferPos(aPos), ensureCaretVisible);
+    internalSetCaretPos(displayToBufferPos(pos), ensureCaretVisible);
     endInternalChanges();
 }
 
-void QSynEdit::internalSetCaretXY(CharPos value, bool ensureVisible)
+void QSynEdit::internalSetCaretPos(CharPos value, bool ensureVisible)
 {
-    Q_ASSERT(validInDoc(value));
-    //value = ensureBufferCoordValid(value);
+    Q_ASSERT(validCaretPos(value));
     Q_ASSERT(validGlyphStart(value));
-    if ((value.ch != mCaretX) || (value.line != mCaretY)) {
+    if ((value.ch != mCaretCh) || (value.line != mCaretLine)) {
         beginInternalChanges();
         auto action = finally([this]{
             endInternalChanges();
         });
-        if (mCaretX != value.ch) {
-            mCaretX = value.ch;
+        if (mCaretCh != value.ch) {
+            mCaretCh = value.ch;
             setStatusChanged(StatusChange::CaretX);
-            invalidateLine(mCaretY);
+            invalidateLine(mCaretLine);
         }
-        if (mCaretY != value.line) {
-            int oldCaretY = mCaretY;
-            mCaretY = value.line;
-            invalidateLine(mCaretY);
-            invalidateGutterLine(mCaretY);
-            invalidateLine(oldCaretY);
-            invalidateGutterLine(oldCaretY);
+        if (mCaretLine != value.line) {
+            int oldCaretLine = mCaretLine;
+            mCaretLine = value.line;
+            invalidateLine(mCaretLine);
+            invalidateGutterLine(mCaretLine);
+            invalidateLine(oldCaretLine);
+            invalidateGutterLine(oldCaretLine);
             setStatusChanged(StatusChange::CaretY);
         }
-        // Call UpdateLastCaretX before DecPaintLock because the event handler it
-        // calls could raise an exception, and we don't want fLastCaretX to be
-        // left in an undefined state if that happens.
         updateLastCaretX();
         if (ensureVisible)
             ensureCaretVisible();
     } else {
-        // Also call UpdateLastCaretX if the caret didn't move. Apps don't know
-        // anything about fLastCaretX and they shouldn't need to. So, to avoid any
-        // unwanted surprises, always update fLastCaretX whenever CaretXY is
-        // assigned to.
-        // Note to SynEdit developers: If this is undesirable in some obscure
-        // case, just save the value of fLastCaretX before assigning to CaretXY and
-        // restore it afterward as appropriate.
+        // Always update mLastCaretX whenever the caret is assigned to,
+        // even if it didn't move.
         updateLastCaretX();
     }
 }
 
-void QSynEdit::internalSetCaretX(int value)
+void QSynEdit::internalSetCaretCh(int value)
 {
-    internalSetCaretXY(CharPos{value, mCaretY});
+    internalSetCaretPos(CharPos{value, mCaretLine});
 }
 
 void QSynEdit::setStatusChanged(StatusChanges changes)
@@ -3243,16 +4284,16 @@ void QSynEdit::updateHScrollbar()
 
 void QSynEdit::doUpdateHScrollbar()
 {
-    int nMin = 0;
-    int nMax = maxScrollWidth();
-    if (nMax<0)
+    int minValue = 0;
+    int maxValue = maxScrollWidth();
+    if (maxValue<0)
         return;
-    int nPage = viewWidth();
-    int nPos = mLeftPos;
-    horizontalScrollBar()->setMinimum(nMin);
-    horizontalScrollBar()->setMaximum(nMax);
-    horizontalScrollBar()->setPageStep(nPage);
-    horizontalScrollBar()->setValue(nPos);
+    int pageStep = viewWidth();
+    int value = mLeftPos;
+    horizontalScrollBar()->setMinimum(minValue);
+    horizontalScrollBar()->setMaximum(maxValue);
+    horizontalScrollBar()->setPageStep(pageStep);
+    horizontalScrollBar()->setValue(value);
     horizontalScrollBar()->setSingleStep(mCharWidth);
     if (mStateFlags.testFlag(StateFlag::EnsureCaretVisible)) {
         ensureCaretVisible(false);
@@ -3275,27 +4316,41 @@ void QSynEdit::updateVScrollbar()
 
 void QSynEdit::doUpdateVScrollbar()
 {
-    int nMin = 0;
-    int nMax = maxScrollHeight();
-    int nPage = mLinesInWindow * mTextHeight;
-    int nPos = mTopPos;
-    verticalScrollBar()->setMinimum(nMin);
-    verticalScrollBar()->setMaximum(nMax);
-    verticalScrollBar()->setPageStep(nPage);
-    verticalScrollBar()->setValue(nPos);
-    verticalScrollBar()->setSingleStep(mTextHeight);
+    int minValue = 0;
+    int maxValue = maxScrollHeight();
+    int pageStep = mLinesInWindow * mTextHeight;
+    if (!mWrapAllComputed) {
+        // while the background layout is incomplete the count is a lower
+        // bound that *drops* on mapping resets (resize, font, wrap toggle);
+        // never let the estimate clamp the view position back
+        maxValue = std::max(maxValue, mTopPos);
+    } else if (mTopPos > maxValue) {
+        // exact range shrank (content deleted, window grew, ...): with the
+        // valueChanged signal blocked below, Qt's implicit clamping is
+        // swallowed, so clamp and re-derive the anchor here
+        mTopPos = std::max(maxValue, 0);
+        deriveAnchorFromTopPos();
+        invalidate();
+    }
+    QScrollBar *scrollBar = verticalScrollBar();
+    // programmatic sync: onVScrolled serves user scrolls only
+    const QSignalBlocker blocker(scrollBar);
+    scrollBar->setMinimum(minValue);
+    scrollBar->setMaximum(maxValue);
+    scrollBar->setPageStep(pageStep);
+    scrollBar->setValue(mTopPos);
+    scrollBar->setSingleStep(mTextHeight);
 }
 
 void QSynEdit::updateCaret()
 {
-    if (mDocument->maxLineWidth()<0)
+    if (maxLineWidth()<0)
         return;
     invalidateRect(calculateCaretRect());
 }
 
 void QSynEdit::recalcCharExtent()
 {
-    int currentTopRow = mTopPos / mTextHeight;
     int currentLeftCol = mLeftPos / mCharWidth;
 
     FontStyle styles[] = {FontStyle::fsBold, FontStyle::fsItalic, FontStyle::fsStrikeOut, FontStyle::fsUnderline};
@@ -3317,141 +4372,86 @@ void QSynEdit::recalcCharExtent()
     if (hasStyles[0]) { // has bold font
         QFont f = font();
         f.setBold(true);
-        QFontMetrics fm(f);
-        QFont f2 = font();
-        f2.setBold(true);
-        QFontMetrics fm2(f);
-        if (fm.lineSpacing()>mTextHeight)
-            mTextHeight=fm.lineSpacing();
-        if (fm2.lineSpacing()>mTextHeight)
-            mTextHeight=fm2.lineSpacing();
-        if (fm.horizontalAdvance("M")>mCharWidth)
-            mCharWidth = fm.horizontalAdvance("M");
+        QFontMetrics styleFm(f);
+        if (styleFm.lineSpacing()>mTextHeight)
+            mTextHeight=styleFm.lineSpacing();
+        if (styleFm.horizontalAdvance("M")>mCharWidth)
+            mCharWidth = styleFm.horizontalAdvance("M");
     }
-    if (hasStyles[1]) { // has strike out font
+    if (hasStyles[1]) { // has italic font
         QFont f = font();
         f.setItalic(true);
-        QFontMetrics fm(f);
-        QFont f2 = font();
-        f2.setItalic(true);
-        QFontMetrics fm2(f);
-        if (fm.lineSpacing()>mTextHeight)
-            mTextHeight=fm.lineSpacing();
-        if (fm2.lineSpacing()>mTextHeight)
-            mTextHeight=fm2.lineSpacing();
-        if (fm.horizontalAdvance("M")>mCharWidth)
-            mCharWidth = fm.horizontalAdvance("M");
+        QFontMetrics styleFm(f);
+        if (styleFm.lineSpacing()>mTextHeight)
+            mTextHeight=styleFm.lineSpacing();
+        if (styleFm.horizontalAdvance("M")>mCharWidth)
+            mCharWidth = styleFm.horizontalAdvance("M");
     }
     if (hasStyles[2]) { // has strikeout
         QFont f = font();
         f.setStrikeOut(true);
-        QFontMetrics fm(f);
-        QFont f2 = font();
-        f2.setStrikeOut(true);
-        QFontMetrics fm2(f);
-        if (fm.lineSpacing()>mTextHeight)
-            mTextHeight=fm.lineSpacing();
-        if (fm2.lineSpacing()>mTextHeight)
-            mTextHeight=fm2.lineSpacing();
-        if (fm.horizontalAdvance("M")>mCharWidth)
-            mCharWidth = fm.horizontalAdvance("M");
+        QFontMetrics styleFm(f);
+        if (styleFm.lineSpacing()>mTextHeight)
+            mTextHeight=styleFm.lineSpacing();
+        if (styleFm.horizontalAdvance("M")>mCharWidth)
+            mCharWidth = styleFm.horizontalAdvance("M");
     }
     if (hasStyles[3]) { // has underline
         QFont f = font();
         f.setUnderline(true);
-        QFontMetrics fm(f);
-        QFont f2 = font();
-        f2.setUnderline(true);
-        QFontMetrics fm2(f);
-        if (fm.lineSpacing()>mTextHeight)
-            mTextHeight=fm.lineSpacing();
-        if (fm2.lineSpacing()>mTextHeight)
-            mTextHeight=fm2.lineSpacing();
-        if (fm.horizontalAdvance("M")>mCharWidth)
-            mCharWidth = fm.horizontalAdvance("M");
+        QFontMetrics styleFm(f);
+        if (styleFm.lineSpacing()>mTextHeight)
+            mTextHeight=styleFm.lineSpacing();
+        if (styleFm.horizontalAdvance("M")>mCharWidth)
+            mCharWidth = styleFm.horizontalAdvance("M");
     }
     mTextHeight *= mLineSpacingFactor;
 
     onSizeOrFontChanged();
-    int newTopPos =  currentTopRow * mTextHeight;
-    setTopPos(newTopPos);
-    if (newTopPos!=mTopPos)
-        mTopPos = newTopPos;
+    // font metrics changed the glyph widths and thus the whole line->row
+    // mapping: keep the content at the viewport top stable
+    adjustTopPosToAnchor();
     setLeftPos(currentLeftCol * mCharWidth);
 }
 
 void QSynEdit::updateModifiedStatusForUndoRedo()
 {
-    setModified(!mUndoList->initialState(), true);
-//    qDebug()<<mModified<<oldModified;
+    if (!mUndoList->initialState()) {
+        // per-view notification on every edit away from the save point
+        // (not only on flag transitions)
+        mLastModifyTime = QDateTime::currentDateTime();
+        setStatusChanged(StatusChange::Modified);
+    }
+    mDocument->setModified(!mUndoList->initialState(), true);
 }
 
-int QSynEdit::reparseLines(int startLine, int endLine, bool toDocumentEnd)
+void QSynEdit::onDocumentLinesReparsed(int startLine, int endLine)
 {
-    PSyntaxState state;
-    int maxLine = toDocumentEnd ? mDocument->count() : endLine;
-    startLine = std::max(0,startLine);
-    endLine = std::min(endLine, mDocument->count());
-    maxLine = std::min(maxLine, mDocument->count());
-
-
-    if (startLine >= maxLine) {
-        invalidateLines(startLine, INT_MAX);
-        return startLine;
-    }
-
-    if (startLine == 0) {
-        mSyntaxer->resetState();
-    } else {
-        mSyntaxer->setState(mDocument->getSyntaxState(startLine-1));
-    }
-    int line = startLine;
-    do {
-        mSyntaxer->setLine(line, mDocument->getLine(line), mDocument->getLineSeq(line));
-        mSyntaxer->nextToEol();
-        state = mSyntaxer->getState();
-        if (line >= endLine && state->equals(mDocument->getSyntaxState(line)) ) {
-            break;
+#ifdef QSYNEDIT_TEST
+    if (endLine != INT_MAX)
+        emit linesReparesd(startLine, endLine-startLine);
+#endif
+    if (mDocument->inUpdate()) {
+        // mid-batch: the fold mapping is not updated yet (it is shifted and
+        // rescanned in onDocumentContentChanged), and invalidateLines()
+        // depends on it via lineToRow(). Defer the repaint to there.
+        if (mPendingReparseInvalidateStart < 0 || startLine < mPendingReparseInvalidateStart)
+            mPendingReparseInvalidateStart = startLine;
+        if (endLine == INT_MAX || mPendingReparseInvalidateEnd == INT_MAX) {
+            mPendingReparseInvalidateEnd = INT_MAX;
+        } else if (endLine > mPendingReparseInvalidateEnd) {
+            mPendingReparseInvalidateEnd = endLine;
         }
-        mDocument->setSyntaxState(line,state);
-        line++;
-    } while (line < maxLine);
-    invalidateLines(startLine, line);
-#ifdef QT_DEBUG
-//    qDebug()<<"parse endLine"<<endLine<<"real end"<<line;
-#endif
-    //don't rescan folds if only currentLine is reparsed
-#ifdef QSYNEDIT_TEST
-        emit linesReparesd(startLine, line-startLine);
-#endif
-    if (line-startLine==1)
-        return line;
-
-    if (mEditingCount>0) {
-        return line;
+    } else {
+        invalidateLines(startLine, endLine);
     }
-    return line;
-}
-
-void QSynEdit::reparseDocument()
-{
-    mSyntaxer->resetState();
-    for (int i =0;i<mDocument->count();i++) {
-        mSyntaxer->setLine(i, mDocument->getLine(i), mDocument->getLineSeq(i));
-        mSyntaxer->nextToEol();
-        mDocument->setSyntaxState(i, mSyntaxer->getState());
-    }
-#ifdef QSYNEDIT_TEST
-    emit linesReparesd(0, mDocument->count());
-#endif
-    invalidateLines(0,mDocument->count());
-    rescanCodeBlocks();
 }
 
 void QSynEdit::uncollapse(const PCodeBlock &foldRange)
 {
     beginInternalChanges();
     foldRange->collapsed = false;
+    syncFoldVisibility();
 
     // Redraw the collapsed line
     invalidateLines(foldRange->fromLine, INT_MAX);
@@ -3468,10 +4468,11 @@ void QSynEdit::collapse(const PCodeBlock &foldRange)
 {
     beginInternalChanges();
     foldRange->collapsed = true;
+    syncFoldVisibility();
 
     // Extract caret from fold
-    if ((mCaretY > foldRange->fromLine) && (mCaretY <= foldRange->toLine)) {
-          setCaretXY(CharPos{(int)mDocument->getLine(foldRange->fromLine).length(),
+    if ((mCaretLine > foldRange->fromLine) && (mCaretLine <= foldRange->toLine)) {
+          setCaretPos(CharPos{(int)mDocument->getLine(foldRange->fromLine).length(),
                                  foldRange->fromLine});
     }
 
@@ -3539,6 +4540,15 @@ int QSynEdit::codeBlockCount() const
     return mCodeBlocks.count();
 }
 
+QList<std::tuple<int,int,bool>> QSynEdit::foldRangesForTest() const
+{
+    QList<std::tuple<int,int,bool>> result;
+    foreach (const PCodeBlock &block, mCodeBlocks) {
+        result.append({block->fromLine, block->toLine, block->collapsed});
+    }
+    return result;
+}
+
 bool QSynEdit::hasCodeBlock(int fromLine, int toLine) const
 {
     foreach(const PCodeBlock &block, mCodeBlocks) {
@@ -3566,6 +4576,9 @@ void QSynEdit::processCodeBlocksOnLinesInserted(int line, int count)
                 collapseChanged = true;
                 block->collapsed = false;
             }
+        } else if (block->unfinished) {
+            // open to the end of file: stay open as the file grows
+            block->toLine = mDocument->count() - 1;
         }
     }
     if (collapseChanged) {
@@ -3584,28 +4597,37 @@ void QSynEdit::processFoldsOnLinesDeleted(int line, int count)
 
     bool collapseChanged=false;
     beginInternalChanges();
-    for (int i = mCodeBlocks.count()-1;i>=0;i--) {
-        PCodeBlock block = mCodeBlocks[i];
+    QVector<PCodeBlock> keptBlocks;
+    keptBlocks.reserve(mCodeBlocks.count());
+    for (const PCodeBlock &block : mCodeBlocks) {
         if (block->fromLine >= line
                 && block->fromLine < line+count)  {
-            mCodeBlocks.remove(i);
-        } else if (block->toLine >= line
-                   && block->toLine < line+count) {
-            mCodeBlocks.remove(i);
+            // the opener is deleted: the block is gone for good
+            continue;
+        }
+        if (block->toLine >= line
+                && block->toLine < line+count) {
+            // only the closure is deleted: the block is still open and
+            // must stay in the list (the rescan assigns its new toLine),
+            // otherwise the partial scan loses it from its initial stack
+            if (block->collapsed) { // its range will change: uncollapse it
+                collapseChanged = true;
+                block->collapsed = false;
+            }
         } else if (block->fromLine >= line + count) { // Move after affected area
             block->move(-count);
         } else if (block->toLine >= line + count) {
             if (block->toLine <= block->fromLine)
-                mCodeBlocks.remove(i);
-            else {
-                block->toLine -= count;
-                if (block->collapsed) { // uncollapse it
-                    collapseChanged = true;
-                    block->collapsed = false;
-                }
+                continue;
+            block->toLine -= count;
+            if (block->collapsed) { // uncollapse it
+                collapseChanged = true;
+                block->collapsed = false;
             }
         }
+        keptBlocks.append(block);
     }
+    mCodeBlocks = keptBlocks;
     if (collapseChanged) {
         updateHScrollbar();
         updateVScrollbar();
@@ -3636,7 +4658,7 @@ void QSynEdit::processFoldsOnLineMoved(int from, int to)
                 block->toLine = to;
             } else if (from < block->toLine && block->toLine <= to)
                 block->toLine -= 1;
-        } else if (to > from) {
+        } else if (from > to) {
             if (block->fromLine == from) {
                 block->fromLine = to;
             } else if (to <= block->fromLine && block->fromLine < from)
@@ -3646,7 +4668,7 @@ void QSynEdit::processFoldsOnLineMoved(int from, int to)
             } else if (to <= block->toLine && block->toLine < from)
                 block->toLine +=1;
         }
-        if (block->toLine<=block->fromLine)
+        if (block->toLine < block->fromLine)
             mCodeBlocks.remove(i);
     }
     if (collapseChanged) {
@@ -3660,81 +4682,215 @@ void QSynEdit::processFoldsOnLineMoved(int from, int to)
 
 void QSynEdit::rescanCodeBlocks()
 {
-    if (!useCodeFolding())
-        return;
-
-    beginInternalChanges();
-    // Did we leave any collapsed folds and are we viewing a code file?
-    if (mCodeBlocks.count() > 0) {
-        QMap<QString,PCodeBlock> rangeIndexes;
-        foreach(const PCodeBlock& block, mCodeBlocks) {
-            if (block->collapsed)
-                rangeIndexes.insert(QString("%1-%2").arg(block->fromLine).arg(block->toLine),block);
-        }
-
-        // Add folds to a separate list
-        internalScanCodeBlocks();
-
-        // Combine new with old folds, preserve parent order
-        foreach(const PCodeBlock &tempBlock, mCodeBlocks) {
-            PCodeBlock b2=rangeIndexes.value(QString("%1-%2").arg(tempBlock->fromLine).arg(tempBlock->toLine),
-                                  PCodeBlock());
-            if (b2) {
-                tempBlock->collapsed=true;
-            }
-        }
-    } else {
-        // We ended up with no folds after deleting, just pass standard data...
-        internalScanCodeBlocks();
-    }
-#ifdef QSYNEDIT_TEST
-    emit foldsRescaned();
-#endif
-    invalidateGutter();
-    endInternalChanges();
+    // a full rescan is just the partial scan over the whole document
+    partialScanCodeBlocks(0, mDocument->count());
 }
 
-void QSynEdit::internalScanCodeBlocks()
+void QSynEdit::syncFoldVisibility()
 {
-    if (!useCodeFolding())
-        return;
-
-    mCodeBlocks.clear();
-    PCodeBlock parent;
-    int line = 0;
-    while (line < mDocument->count()) { // index is valid for LinesToScan and fLines
-        // If there is a collapsed fold over here, skip it
-        // Find an opening character on this line
-        int blockEnded=mDocument->blockEnded(line);
-        int blockStarted=mDocument->blockStarted(line);
-        if (blockEnded>0) {
-            for (int i=0; i<blockEnded;i++) {
-                if (!parent)
-                    break;
-                if (blockStarted>0)
-                    parent->toLine = line - 1;
-                else
-                    parent->toLine = line;
-                parent = parent->parent.lock();
+    // rebuild the row index's hidden flags from the fold ranges: unhide
+    // everything, then hide the effective collapsed ranges (the fold start
+    // line itself stays visible)
+    int count = mDocument->count();
+    if (count > 0)
+        mRowIndex.setHidden(0, count - 1, false);
+    if (useCodeFolding()) {
+        foreach (const PCodeBlock &block, mCodeBlocks) {
+            if (block->collapsed && !block->parentCollapsed()
+                    && foldHasHiddenLines(block)) {
+                int lastHidden = foldEndLineVisible(block)
+                        ? block->toLine - 1 : block->toLine;
+                mRowIndex.setHidden(block->fromLine + 1, lastHidden, true);
             }
+            block->hadEndLineSuffix = foldEndLineVisible(block);
         }
-        if (blockStarted>0) {
-            for (int i=0; i<blockStarted;i++) {
-                PCodeBlock newBlock = std::make_shared<CodeBlock>(parent,line,line);
-                if (parent != nullptr) {
-                    parent->subBlocks.append(newBlock);
+    }
+    // the anchor may have been folded away: re-adsorb it to the fold start
+    // (the nearest visible line above; line 0 is never hidden), keeping the
+    // segment number where it still fits (recalc clamps it)
+    if (mTopLine >= 0 && mTopLine < mRowIndex.count()
+            && mRowIndex.isHidden(mTopLine)) {
+        int prev = mRowIndex.prevVisibleLine(mTopLine);
+        mTopLine = std::max(prev, 0);
+    }
+    recalcTopPosFromAnchor();
+}
+
+void QSynEdit::partialScanCodeBlocks(int fromLine, int reparseToLine)
+{
+    if (!useCodeFolding()) {
+        // folding off: nothing may stay hidden in the row index
+        syncFoldVisibility();
+        return;
+    }
+
+    beginInternalChanges();
+    // snapshot of the (already shift-maintained) block list
+    QVector<PCodeBlock> oldBlocks = mCodeBlocks;
+    // chain blocks: old blocks strictly containing the scan start,
+    // outermost first (oldBlocks is sorted by fromLine)
+    QVector<PCodeBlock> stack;
+    foreach (const PCodeBlock &block, oldBlocks) {
+        if (block->fromLine < fromLine
+                && (block->toLine >= fromLine || block->unfinished))
+            stack.append(block);
+    }
+    // collapsed blocks are re-matched by kind and range when the scan closes a block
+    QMap<CodeBlockRangeKey, PCodeBlock> collapsedBlocks;
+    foreach (const PCodeBlock &block, oldBlocks) {
+        if (block->collapsed)
+            collapsedBlocks.insert({block->kind, block->fromLine, block->toLine}, block);
+    }
+    // kept blocks before the scan start: identity, flags and subtrees are
+    // all preserved (their children lie entirely before the start too)
+    QVector<PCodeBlock> newBlocks;
+    foreach (const PCodeBlock &block, oldBlocks) {
+        if (block->fromLine < fromLine)
+            newBlocks.append(block);
+    }
+    // chain blocks keep their children before the start; children inside
+    // the scan region are rebuilt by the scan
+    for (const PCodeBlock &block : stack) {
+        QVector<PCodeBlock> keptChildren;
+        foreach (const PCodeBlock &child, block->subBlocks) {
+            if (child->fromLine < fromLine)
+                keptChildren.append(child);
+        }
+        block->subBlocks = keptChildren;
+    }
+    // freeze line: syntax states at/after it are provably unchanged
+    int L = std::min(std::max(reparseToLine, fromLine), mDocument->count());
+    // old open stack at the freeze line, for the positional fixup after
+    // the scan stops (pre-scan values: chain blocks' toLines are only
+    // assigned when the scan closes them, so blocks still open at L keep
+    // their old toLine)
+    QVector<PCodeBlock> oldStackAtL;
+    if (L < mDocument->count()) {
+        foreach (const PCodeBlock &block, oldBlocks) {
+            if (block->fromLine < L
+                    && (block->toLine >= L || block->unfinished))
+                oldStackAtL.append(block);
+        }
+    }
+
+    PCodeBlock parent = stack.isEmpty() ? PCodeBlock() : stack.last();
+    int count = mDocument->count();
+    int line = fromLine;
+    // isomorphic to the full scan from this point on: same initial stack,
+    // same deltas ahead
+    while (line < count && line < L) {
+        QVector<BlockDelimiterEvent> events = mDocument->blockEvents(line);
+        if (events.isEmpty()) {
+            int ended = mDocument->blockEnded(line);
+            int started = mDocument->blockStarted(line);
+            for (int i = 0; i < ended + started; ++i)
+                events.append({-1, i >= ended});
+        }
+        for (const BlockDelimiterEvent &event : events) {
+            if (!event.started) {
+                if (!parent)
+                    continue;
+                if (parent->fromLine == line) {
+                    PCodeBlock sameLineBlock = parent;
+                    parent = parent->parent.lock();
+                    newBlocks.removeOne(sameLineBlock);
+                    if (parent)
+                        parent->subBlocks.removeOne(sameLineBlock);
+                    continue;
                 }
-                mCodeBlocks.append(newBlock);
-                parent = newBlock;
+                parent->toLine = line;
+                parent->toCh = event.ch;
+                parent->unfinished = false;
+                // collapsed preservation: restore the flag only when the
+                // rebuilt range matches a previously collapsed block
+                parent->collapsed = collapsedBlocks.contains(
+                            {parent->kind, parent->fromLine, parent->toLine});
+                parent = parent->parent.lock();
+                continue;
             }
+            PCodeBlock newBlock = std::make_shared<CodeBlock>(parent, line, line, event.kind);
+            newBlock->fromCh = event.ch;
+            if (parent) {
+                parent->subBlocks.append(newBlock);
+            }
+            newBlocks.append(newBlock);
+            parent = newBlock;
         }
         line++;
     }
-    //remove all unfinished folds
-    while (parent != nullptr) {
-        mCodeBlocks.removeAll(parent);
-        parent = parent->parent.lock();
+    if (line == count) {
+        // ran out of document: the still-open blocks stay open to the end
+        // of file (a later edit can complete them and revive the fold)
+        while (parent != nullptr) {
+            parent->unfinished = true;
+            parent->toLine = count - 1;
+            parent->toCh = -1;
+            parent->collapsed = collapsedBlocks.contains(
+                        {parent->kind, parent->fromLine, parent->toLine});
+            parent = parent->parent.lock();
+        }
+    } else {
+        // stopped at the freeze line: the old and new open stacks have
+        // equal depth, except that the old stack may additionally hold
+        // chain blocks the scan already closed early (their closure brace
+        // at L is an extra close in the new pairing)
+        QVector<PCodeBlock> newStack;
+        for (PCodeBlock p = parent; p; p = p->parent.lock())
+            newStack.prepend(p);
+        Q_ASSERT(newStack.count() <= oldStackAtL.count());
+        int matched = std::min(newStack.count(), oldStackAtL.count());
+        for (int i = 0; i < matched; i++) {
+            const PCodeBlock &oldB = oldStackAtL[i];
+            const PCodeBlock &newB = newStack[i];
+            if (oldB == newB) {
+                // identity-preserved chain block: re-append the children
+                // the region surgery removed (their parent links were
+                // never touched)
+                foreach (const PCodeBlock &child, oldB->subBlocks) {
+                    if (child->fromLine >= L)
+                        newB->subBlocks.append(child);
+                }
+            } else {
+                // rebuilt block: it closes at the same line as its old
+                // counterpart (deltas below L are frozen)
+                newB->toLine = oldB->toLine;
+                newB->toCh = oldB->toCh;
+                newB->unfinished = oldB->unfinished;
+                newB->collapsed = collapsedBlocks.contains(
+                            {newB->kind, newB->fromLine, newB->toLine});
+                // adopt the old counterpart's children below the freeze line
+                foreach (const PCodeBlock &child, oldB->subBlocks) {
+                    if (child->fromLine >= L) {
+                        child->parent = newB;
+                        newB->subBlocks.append(child);
+                    }
+                }
+            }
+        }
+#ifdef QT_DEBUG
+        // Remaining identity-preserved chain blocks must have been closed
+        // early. Blocks rebuilt or removed inside the scan region do not
+        // carry that invariant.
+        for (int i = matched; i < oldStackAtL.count(); i++) {
+            if (oldStackAtL[i]->fromLine < fromLine)
+                Q_ASSERT(oldStackAtL[i]->toLine < L || oldStackAtL[i]->unfinished);
+        }
+#endif
     }
+    // frozen blocks at/below the freeze line are appended wholesale;
+    // their ranges and parent links are intact
+    foreach (const PCodeBlock &block, oldBlocks) {
+        if (block->fromLine >= L)
+            newBlocks.append(block);
+    }
+    mCodeBlocks = newBlocks;
+#ifdef QSYNEDIT_TEST
+    emit foldsRescaned();
+#endif
+    // the fold structure changed: rebuild the row index's hidden flags
+    syncFoldVisibility();
+    invalidateGutter();
+    endInternalChanges();
 }
 
 PCodeBlock QSynEdit::foldStartAtLine(int line) const
@@ -3796,7 +4952,7 @@ PCodeBlock QSynEdit::foldEndAtLine(int line)
 
 void QSynEdit::paintCaret(QPainter &painter, const QRect rcClip)
 {
-    if (m_blinkStatus!=1)
+    if (mBlinkStatus!=1)
         return;
     painter.setClipRect(rcClip);
     if (rcClip.left() < mGutterWidth)
@@ -3895,7 +5051,9 @@ void QSynEdit::onHScrolled(int value)
 
 void QSynEdit::onVScrolled(int value)
 {
+    // user scrolls only: programmatic syncs block valueChanged
     mTopPos = value;
+    deriveAnchorFromTopPos();
     invalidate();
 }
 
@@ -4136,7 +5294,7 @@ void QSynEdit::setActiveLineColor(const QColor &activeLineColor)
 {
     if (mActiveLineColor!=activeLineColor) {
         mActiveLineColor = activeLineColor;
-        invalidateLine(mCaretY);
+        invalidateLine(mCaretLine);
     }
 }
 
@@ -4154,7 +5312,8 @@ void QSynEdit::setTabSize(int newTabSize)
 {
     if (newTabSize!=tabSize()) {
         beginInternalChanges();
-        mDocument->setTabSize(newTabSize);
+        mGlyphCalculator.setTabSize(newTabSize);
+        invalidateAllLineMetrics();
         invalidate();
         endInternalChanges();
     }
@@ -4162,7 +5321,7 @@ void QSynEdit::setTabSize(int newTabSize)
 
 int QSynEdit::tabWidth() const
 {
-    return mDocument->tabWidth();
+    return mGlyphCalculator.tabWidth();
 }
 
 EditorOptions QSynEdit::getOptions() const
@@ -4177,7 +5336,7 @@ void QSynEdit::setOptions(const EditorOptions &value)
 {
     if (value != mOptions) {
         beginInternalChanges();
-        bool bUpdateAll =
+        bool updateAll =
                 !sameEditorOption(value,mOptions, EditorOption::ShowLeadingSpaces)
                 || !sameEditorOption(value,mOptions, EditorOption::LigatureSupport)
                 || !sameEditorOption(value,mOptions, EditorOption::ForceMonospace)
@@ -4185,20 +5344,28 @@ void QSynEdit::setOptions(const EditorOptions &value)
                 || !sameEditorOption(value,mOptions, EditorOption::ShowTrailingSpaces)
                 || !sameEditorOption(value,mOptions, EditorOption::ShowLineBreaks)
                 || !sameEditorOption(value,mOptions, EditorOption::ShowRainbowColor);
+        bool wordWrapChanged = !sameEditorOption(value,mOptions, EditorOption::WordWrap);
         mOptions = value;
+        if (wordWrapChanged)
+            mLeftPos = 0;
 
         setScrollBars(mScrollBars);
-        mDocument->setForceMonospace(mOptions.testFlag(EditorOption::ForceMonospace) );
+        mGlyphCalculator.setForceMonospace(mOptions.testFlag(EditorOption::ForceMonospace));
+        invalidateAllLineMetrics();
+        if (wordWrapChanged)
+            // every line's segment count changed; keep the content at
+            // the viewport top stable
+            adjustTopPosToAnchor();
 
         // constrain caret position to MaxScrollWidth if eoScrollPastEol is enabled
-        internalSetCaretXY(caretXY());
+        internalSetCaretPos(caretPos());
         if (mOptions.testFlag(EditorOption::ScrollPastEol)) {
             internalSetSelBegin(selBegin());
             internalSetSelEnd(selEnd());
         }
         updateHScrollbar();
         updateVScrollbar();
-        if (bUpdateAll)
+        if (updateAll || wordWrapChanged)
             invalidate();
         endInternalChanges();
     }
@@ -4206,7 +5373,7 @@ void QSynEdit::setOptions(const EditorOptions &value)
 
 int QSynEdit::tabSize() const
 {
-    return mDocument->tabSize();
+    return mGlyphCalculator.tabSize();
 }
 
 inline bool isGroupChange(ChangeReason reason){
@@ -4255,8 +5422,15 @@ void QSynEdit::doUndo()
                 lastChange = item->changeReason();
             }
         } while (keepGoing);
+        // restore the pre-edit caret/selection/mode as recorded by the block;
+        // use the internal setters so the restored mode (e.g. Column)
+        // is not clobbered
+        beginInternalChanges();
+        internalSetCaretPos(endInfo->caret);
+        internalSetSelBegin(endInfo->selBegin);
+        internalSetSelEnd(endInfo->selEnd);
         setActiveSelectionMode(endInfo->selMode);
-        setCaretAndSelection(endInfo->caret,endInfo->selBegin,endInfo->selEnd);
+        endInternalChanges();
     }
     foreach(size_t number, undoedNumbers) {
         mRedoList->addCaretAndSelectionInfo(
@@ -4266,6 +5440,7 @@ void QSynEdit::doUndo()
         mUndoList->removeCaretAndSelInfo(number);
     }
     updateModifiedStatusForUndoRedo();
+    mDocument->notifyUndoRedoStateChanged();
     endEditing();
     onChanged();
 }
@@ -4274,11 +5449,11 @@ void QSynEdit::doUndoItem()
 {
     mUndoing = true;
     beginEditing();
-    bool ChangeScrollPastEol = ! mOptions.testFlag(EditorOption::ScrollPastEol);
+    bool changeScrollPastEol = ! mOptions.testFlag(EditorOption::ScrollPastEol);
     mOptions.setFlag(EditorOption::ScrollPastEol);
     auto action = finally([&,this]{
         endEditing();
-        if (ChangeScrollPastEol)
+        if (changeScrollPastEol)
             mOptions.setFlag(EditorOption::ScrollPastEol,false);
         mUndoing = false;
     });
@@ -4295,7 +5470,7 @@ void QSynEdit::doUndoItem()
                         QStringList(),
                         item->changeSelMode(),
                         item->changeNumber());
-            internalSetCaretXY(item->changeStartPos());
+            internalSetCaretPos(item->changeStartPos());
             break;
         case ChangeReason::LeftTop:
         {
@@ -4321,12 +5496,15 @@ void QSynEdit::doUndoItem()
                         QStringList(),
                         item->changeSelMode(),
                         item->changeNumber());
-            setCaretAndSelection(caretXY(), item->changeStartPos(), item->changeEndPos());
+            // the mode was already restored from the item at function
+            // entry; use the internal setters so it is not clobbered
+            internalSetSelBegin(item->changeStartPos());
+            internalSetSelEnd(item->changeEndPos());
             break;
         case ChangeReason::InsertLine:
             Q_ASSERT(mDocument->count()==1);
             properDeleteLine(0,true);
-            setCaretXY(fileBegin());
+            setCaretPos(fileBegin());
             mRedoList->addRedo(
                         item->changeReason(),
                         item->changeStartPos(),
@@ -4334,6 +5512,9 @@ void QSynEdit::doUndoItem()
                         QStringList{},
                         item->changeSelMode(),
                         item->changeNumber());
+            break;
+        case ChangeReason::ReplaceContent:
+            doUndoRedoContentReplacement(item, true);
             break;
         case ChangeReason::Input: {
             doUndoRedoInput(item->changeText()[0],
@@ -4354,7 +5535,7 @@ void QSynEdit::doUndoItem()
                         tmpText,
                         item->changeSelMode(),
                         item->changeNumber());
-            setCaretXY(item->changeStartPos());
+            setCaretPos(item->changeStartPos());
             break;
         }
         case ChangeReason::ReplaceLine:
@@ -4372,7 +5553,7 @@ void QSynEdit::doUndoItem()
             int fromLine = item->changeEndPos().line;
             int toLine = item->changeStartPos().line;
             properMoveLine(fromLine, toLine,true);
-            setCaretXY(item->changeStartPos());
+            setCaretPos(item->changeStartPos());
             mRedoList->addRedo(
                         item->changeReason(),
                         item->changeStartPos(),
@@ -4389,14 +5570,14 @@ void QSynEdit::doUndoItem()
             QString rightStr = tempStr.mid(startPos.ch);
             QStringList helper({"",""});
             beginEditing();
-            if (shouldInsertAfterCurrentLine(startPos.line, leftStr, rightStr, false)) {
+            if (shouldInsertAfterCurrentLine(startPos.line, leftStr, rightStr)) {
                 properSetLine(startPos.line, leftStr, false);
                 properInsertLine(startPos.line+1, rightStr, true);
             } else {
                 properInsertLine(startPos.line, leftStr,false);
                 properSetLine(startPos.line+1, rightStr, true);
             }
-            setCaretXY(item->changeStartPos());
+            setCaretPos(item->changeStartPos());
             endEditing();
             mRedoList->addRedo(
                         item->changeReason(),
@@ -4414,14 +5595,14 @@ void QSynEdit::doUndoItem()
             QString rightStr = tempStr.mid(startPos.ch);
             QStringList helper({"",""});
             beginEditing();
-            if (shouldInsertAfterCurrentLine(startPos.line, leftStr, rightStr, false)) {
+            if (shouldInsertAfterCurrentLine(startPos.line, leftStr, rightStr)) {
                 properSetLine(startPos.line, leftStr, false);
                 properInsertLine(startPos.line+1, rightStr, true);
             } else {
                 properInsertLine(startPos.line, leftStr,false);
                 properSetLine(startPos.line+1, rightStr, true);
             }
-            setCaretXY(item->changeEndPos());
+            setCaretPos(item->changeEndPos());
             endEditing();
             mRedoList->addRedo(
                         item->changeReason(),
@@ -4437,26 +5618,15 @@ void QSynEdit::doUndoItem()
         case ChangeReason::Delete: {
             // If there's no selection, we have to set
             // the Caret's position manualy.
-//            qDebug()<<"undo delete";
-//            qDebug()<<Item->changeText();
-//            qDebug()<<Item->changeStartPos().Line<<Item->changeStartPos().Char;
             CharPos startPos = item->changeStartPos();
             CharPos endPos = item->changeEndPos();
-            if (item->changeSelMode()==SelectionMode::Column) {
-                int xFrom = charToGlyphLeft(startPos.line, startPos.ch);
-                int xTo = charToGlyphLeft(endPos.line, endPos.ch);
-                if (xFrom > xTo)
-                    std::swap(xFrom, xTo);
-                startPos.ch = xposToGlyphStartChar(startPos.line,xFrom);
-            }
             doInsertText(startPos,item->changeText(),item->changeSelMode(),
                          startPos.line,
                          endPos.line);
-            if (item->changeReason() == ChangeReason::DeleteChar
-                    || item->changeReason() == ChangeReason::MergeWithNextLine)
-                setCaretXY(item->changeStartPos());
+            if (item->changeReason() == ChangeReason::DeleteChar)
+                setCaretPos(item->changeStartPos());
             else
-                setCaretXY(item->changeEndPos());
+                setCaretPos(item->changeEndPos());
             mRedoList->addRedo(
                         item->changeReason(),
                         item->changeStartPos(),
@@ -4464,6 +5634,28 @@ void QSynEdit::doUndoItem()
                         item->changeText(),
                         item->changeSelMode(),
                         item->changeNumber());
+            break;
+        }
+        case ChangeReason::ColumnDelete: {
+            std::shared_ptr<ColumnDeleteUndoItem> colItem =
+                    std::dynamic_pointer_cast<ColumnDeleteUndoItem>(item);
+            Q_ASSERT(colItem);
+            const QStringList &text = item->changeText();
+            const QList<int> &leftChars = colItem->perLineLeftChars();
+            Q_ASSERT(text.size() == leftChars.size());
+            // reinsert the deleted text at the exact per-line positions
+            // recorded by the deletion
+            int line = std::min(item->changeStartPos().line,
+                                item->changeEndPos().line);
+            for (int i = 0; i < text.size(); i++, line++) {
+                QString s = mDocument->getLine(line);
+                s.insert(leftChars[i], text[i]);
+                properSetLine(line, s, i == text.size()-1);
+            }
+            setCaretPos(item->changeEndPos());
+            // push the same item to the redo list, keeping the per-line
+            // left edges for a subsequent undo
+            mRedoList->addRedo(item);
             break;
         }
         case ChangeReason::LineBreak:{
@@ -4476,13 +5668,13 @@ void QSynEdit::doUndoItem()
             CharPos pos = item->changeStartPos();
             QString tmpStr = mDocument->getLine(pos.line);
 
-            if (shouldInsertAfterCurrentLine(pos.line,tmpStr,s,true)) {
+            if (shouldInsertAfterCurrentLine(pos.line,tmpStr,s)) {
                 properDeleteLine(pos.line+1, false);
             } else {
                 properDeleteLine(pos.line, false);
             }
             properSetLine(pos.line, tmpStr+s, true);
-            setCaretXY(pos);
+            setCaretPos(pos);
             mRedoList->addRedo(
                         item->changeReason(),
                         item->changeStartPos(),
@@ -4495,7 +5687,7 @@ void QSynEdit::doUndoItem()
         case ChangeReason::DuplicateLine:{
             QString s;
             properDeleteLine(item->changeStartPos().line+1,true);
-            setCaretXY(item->changeStartPos());
+            setCaretPos(item->changeStartPos());
             mRedoList->addRedo(
                         item->changeReason(),
                         item->changeStartPos(),
@@ -4526,9 +5718,9 @@ void QSynEdit::doRedo()
     beginEditing();
     //skip group chain breakers
     while (mRedoList->lastChangeReason()==ChangeReason::GroupBreak) {
-        PUndoItem item = mRedoList->popItem();
-        redoedNumbers.insert(item->changeNumber());
-        mUndoList->restoreChange(item);
+        PUndoItem poppedItem = mRedoList->popItem();
+        redoedNumbers.insert(poppedItem->changeNumber());
+        mUndoList->restoreChange(poppedItem);
     }
     ChangeReason lastChange = mRedoList->lastChangeReason();
     bool keepGoing;
@@ -4561,9 +5753,17 @@ void QSynEdit::doRedo()
                     mRedoList->caretAndSelAfterChange(number));
         mRedoList->removeCaretAndSelInfo(number);
     }
+    // restore the post-edit caret/selection/mode as recorded by the block;
+    // use the internal setters so the restored mode (e.g. Column)
+    // is not clobbered
+    beginInternalChanges();
+    internalSetCaretPos(endInfo->caret);
+    internalSetSelBegin(endInfo->selBegin);
+    internalSetSelEnd(endInfo->selEnd);
     setActiveSelectionMode(endInfo->selMode);
-    setCaretAndSelection(endInfo->caret,endInfo->selBegin,endInfo->selEnd);
-    updateModifiedStatusForUndoRedo();    
+    endInternalChanges();
+    updateModifiedStatusForUndoRedo();
+    mDocument->notifyUndoRedoStateChanged();
     onChanged();
     endEditing();
 }
@@ -4571,14 +5771,14 @@ void QSynEdit::doRedo()
 void QSynEdit::doRedoItem()
 {
     mUndoing = true;
-    bool ChangeScrollPastEol = ! mOptions.testFlag(EditorOption::ScrollPastEol);
+    bool changeScrollPastEol = ! mOptions.testFlag(EditorOption::ScrollPastEol);
     mOptions.setFlag(EditorOption::ScrollPastEol);
     mUndoList->setInsideRedo(true);
     beginEditing();
     auto action = finally([&,this]{
         endEditing();
         mUndoList->setInsideRedo(false);
-        if (ChangeScrollPastEol)
+        if (changeScrollPastEol)
             mOptions.setFlag(EditorOption::ScrollPastEol,false);
         mUndoing = false;
     });
@@ -4594,7 +5794,7 @@ void QSynEdit::doRedoItem()
                         QStringList(),
                         mActiveSelectionMode,
                         item->changeNumber());
-            //setCaretXY(item->changeStartPos());
+            //setCaretPos(item->changeStartPos());
             break;
         case ChangeReason::LeftTop:
         {
@@ -4621,7 +5821,7 @@ void QSynEdit::doRedoItem()
                         mActiveSelectionMode,
                         item->changeNumber());
 //            setCaretAndSelection(
-//                        caretXY(),
+//                        caretPos(),
 //                        item->changeStartPos(),
 //                        item->changeEndPos());
             break;
@@ -4641,7 +5841,7 @@ void QSynEdit::doRedoItem()
         case ChangeReason::InsertLine:
             Q_ASSERT(mDocument->count()==0);
             properInsertLine(0,"",true);
-            setCaretXY(fileBegin());
+            setCaretPos(fileBegin());
             mUndoList->restoreChange(
                         item->changeReason(),
                         item->changeStartPos(),
@@ -4661,6 +5861,9 @@ void QSynEdit::doRedoItem()
                         );
             properSetLine(item->changeStartPos().line,item->changeText()[0], true);
             break;
+        case ChangeReason::ReplaceContent:
+            doUndoRedoContentReplacement(item, false);
+            break;
         case ChangeReason::Input: {
             doUndoRedoInput(item->changeText()[0],
                           item->changeStartPos(),
@@ -4678,7 +5881,7 @@ void QSynEdit::doRedoItem()
             doInsertText(item->changeStartPos(),item->changeText(), item->changeSelMode(),
                          item->changeStartPos().line,
                          item->changeEndPos().line);
-            setCaretXY(item->changeEndPos());
+            setCaretPos(item->changeEndPos());
             mUndoList->restoreChange(item->changeReason(),
                                  item->changeStartPos(),
                                  item->changeEndPos(),
@@ -4687,14 +5890,14 @@ void QSynEdit::doRedoItem()
                                  item->changeNumber());
             break;
         case ChangeReason::MergeWithNextLine:
-            setCaretXY(item->changeStartPos());
+            setCaretPos(item->changeStartPos());
             doMergeWithNextLine();
             mUndoList->restoreChange(item->changeReason(), item->changeStartPos(),
                                  item->changeEndPos(),item->changeText(),
                                  item->changeSelMode(),item->changeNumber());
             break;
         case ChangeReason::MergeWithPrevLine:
-            setCaretXY(item->changeEndPos());
+            setCaretPos(item->changeEndPos());
             doMergeWithPrevLine();
             mUndoList->restoreChange(item->changeReason(), item->changeStartPos(),
                                  item->changeEndPos(),item->changeText(),
@@ -4707,14 +5910,21 @@ void QSynEdit::doRedoItem()
             mUndoList->restoreChange(item->changeReason(), item->changeStartPos(),
                                  item->changeEndPos(),item->changeText(),
                                  item->changeSelMode(),item->changeNumber());
-            setCaretXY(item->changeStartPos());
+            setCaretPos(item->changeStartPos());
+            break;
+        case ChangeReason::ColumnDelete:
+            doDeleteText(item->changeStartPos(),item->changeEndPos(),item->changeSelMode());
+            // push the same item back to the undo list, keeping the
+            // per-line left edges for a subsequent undo
+            mUndoList->restoreChange(item);
+            setCaretPos(item->changeStartPos());
             break;
         case ChangeReason::LineBreak: {
-            CharPos CaretPt = item->changeStartPos();
+            CharPos caret = item->changeStartPos();
             mUndoList->restoreChange(item->changeReason(), item->changeStartPos(),
                                  item->changeEndPos(),item->changeText(),
                                  item->changeSelMode(),item->changeNumber());
-            setCaretAndSelection(CaretPt, CaretPt, CaretPt);
+            setCaretAndSelection(caret, caret, caret);
             doBreakLine();
             break;
         }
@@ -4722,7 +5932,7 @@ void QSynEdit::doRedoItem()
             mUndoList->restoreChange(item->changeReason(), item->changeStartPos(),
                                  item->changeEndPos(),item->changeText(),
                                  item->changeSelMode(),item->changeNumber());
-            setCaretXY(item->changeStartPos());
+            setCaretPos(item->changeStartPos());
             doDuplicateCurrentLine();
             break;
         }
@@ -4736,26 +5946,26 @@ void QSynEdit::doRedoItem()
 void QSynEdit::doZoomIn()
 {
     QFont newFont = font();
-    int size = newFont.pixelSize();
+    int size = newFont.pointSize();
     size++;
-    newFont.setPixelSize(size);
+    newFont.setPointSize(size);
     setFont(newFont);
 }
 
 void QSynEdit::doZoomOut()
 {
     QFont newFont = font();
-    int size = newFont.pixelSize();
+    int size = newFont.pointSize();
     size--;
     if (size<2)
         size = 2;
-    newFont.setPixelSize(size);
+    newFont.setPointSize(size);
     setFont(newFont);
 }
 
 QString QSynEdit::selText() const
 {
-    if (!selAvail()) {
+    if (!hasSelContent()) {
         return "";
     } else {
         int firstLine = selBegin().line;
@@ -4783,8 +5993,8 @@ QString QSynEdit::selText() const
                     result += mDocument->getLine(i);
                     result+=lineBreak();
                 }
-                const QString &line = mDocument->getLine(lastLine);
-                result.append(line.constData(), charTo);
+                const QString &lineText = mDocument->getLine(lastLine);
+                result.append(lineText.constData(), charTo);
                 return result;
             }
         }
@@ -4818,7 +6028,7 @@ QString QSynEdit::selText() const
 QStringList QSynEdit::selContent() const
 {
     QStringList result;
-    if (!selAvail()) {
+    if (!hasSelContent()) {
         return result;
     } else {
         int firstLine = selBegin().line;
@@ -4836,8 +6046,8 @@ QStringList QSynEdit::selContent() const
                 for (int i = firstLine + 1; i<=lastLine - 1; i++) {
                     result += mDocument->getLine(i);
                 }
-                const QString &line = mDocument->getLine(lastLine);
-                result.append(line.left(charTo));
+                const QString &lineText = mDocument->getLine(lastLine);
+                result.append(lineText.left(charTo));
                 return result;
             }
         }
@@ -4867,7 +6077,7 @@ QStringList QSynEdit::selContent() const
 
 int QSynEdit::selCount() const
 {
-    if (!selAvail())
+    if (!hasSelContent())
         return 0;
     if (mActiveSelectionMode == SelectionMode::Column)
         return selText().length();
@@ -4961,6 +6171,8 @@ void QSynEdit::setUseCodeFolding(bool value)
 {
     if (mUseCodeFolding!=value) {
         mUseCodeFolding = value;
+        // toggling folding off must unhide everything in the row index
+        syncFoldVisibility();
     }
 }
 
@@ -4976,12 +6188,12 @@ void QSynEdit::saveToFile(QFile &file, const QByteArray &encoding, QByteArray &r
 
 QString QSynEdit::displayLineText()
 {
-    return getDisplayStringAtLine(mCaretY);
+    return getDisplayStringAtLine(mCaretLine);
 }
 
 QString QSynEdit::lineText() const
 {
-    return mDocument->getLine(mCaretY);
+    return mDocument->getLine(mCaretLine);
 }
 
 QString QSynEdit::lineText(int line) const
@@ -5010,7 +6222,7 @@ bool QSynEdit::findLineTextBySeq(size_t lineSeq,  QString& text) const
     return true;
 }
 
-const PConstSyntaxer QSynEdit::syntaxer() const
+PConstSyntaxer QSynEdit::syntaxer() const
 {
     return mSyntaxer;
 }
@@ -5022,17 +6234,91 @@ void QSynEdit::setSyntaxer(const PSyntaxer &syntaxer)
     mSyntaxer = syntaxer;
     if (oldSyntaxer ->language() != syntaxer->language()) {
         recalcCharExtent();
-        mDocument->beginUpdate();
-        reparseDocument();
-        mDocument->endUpdate();
+        // the document keeps its own bare instance as the single writer of
+        // the shared syntax states; it reparses and notifies the other views
+        mDocument->setSyntaxer(syntaxer->createInstance());
     }
-    mDocument->invalidateAllNonTempLineWidth();
+    invalidateAllLineMetrics();
     invalidate();
 }
 
-const std::shared_ptr<const Document> QSynEdit::document() const
+void QSynEdit::onDocumentSyntaxerChanged()
+{
+    if (mSyntaxer->language() != mDocument->syntaxerLanguage()) {
+        // the language was changed by another view sharing this document:
+        // adopt it with a default-configured instance; reapplying the color
+        // scheme is the application side's business
+        mSyntaxer = mDocument->createSyntaxerInstance();
+        recalcCharExtent();
+        invalidateAllLineMetrics();
+    }
+    rescanCodeBlocks();
+    invalidate();
+}
+
+PDocument QSynEdit::document() const
 {
     return mDocument;
+}
+
+void QSynEdit::setDocument(const PDocument &document)
+{
+    Q_ASSERT(document);
+    if (!document || mDocument == document)
+        return;
+    disconnect(mDocument.get(), nullptr, this, nullptr);
+    disconnect(mUndoList.get(), nullptr, this, nullptr);
+    mDocument = document;
+    // the row index mirrors the new document's structure; the fold
+    // visibility is synced by the rescan below
+    mRowIndex.reset(document->count());
+    // the undo/redo stacks are owned by the document; the view re-points
+    // its aliases and inherits the shared history as-is
+    mUndoList = mDocument->undoList();
+    mRedoList = mDocument->redoList();
+    connect(mDocument.get(), &Document::changed, this, &QSynEdit::onLinesChanged);
+    connect(mDocument.get(), &Document::changing, this, &QSynEdit::onLinesChanging);
+    connect(mDocument.get(), &Document::contentChanged, this, &QSynEdit::onDocumentContentChanged);
+    connect(mDocument.get(), &Document::undoRedoStateChanged,
+            this, &QSynEdit::updateModifiedStatusForUndoRedo);
+    connect(mDocument.get(), &Document::modifiedChanged,
+            this, &QSynEdit::onDocumentModifiedChanged);
+    connect(mDocument.get(), &Document::syntaxerChanged,
+            this, &QSynEdit::onDocumentSyntaxerChanged);
+    connect(mDocument.get(), &Document::linesReparsed,
+            this, &QSynEdit::onDocumentLinesReparsed);
+    connect(mUndoList.get(), &UndoList::addedUndo, this, &QSynEdit::onUndoAdded);
+    // reset per-view state; the caret/scroll reset must not be recorded
+    // into the shared undo stacks
+    bool oldUndoing = mUndoing;
+    mUndoing = true;
+    mTopPos = 0;
+    mTopLine = 0;
+    mTopSegment = 0;
+    mLeftPos = 0;
+    setCaretPos(fileBegin());
+    mCodeBlocks.clear();
+    mUndoing = oldUndoing;
+    // the language is a document-level property: adopt the shared document's
+    // syntaxer (with default attributes; the color scheme is view-side and
+    // reapplied by the application)
+    if (mSyntaxer->language() != mDocument->syntaxerLanguage()) {
+        mSyntaxer = mDocument->createSyntaxerInstance();
+        recalcCharExtent();
+    }
+    mPendingReparseInvalidateStart = -1;
+    mPendingReparseInvalidateEnd = -1;
+    invalidateAllLineMetrics();
+    // the document's modified flag is authoritative: attaching a view must
+    // not recompute it from the undo stacks (a document can be modified
+    // with an empty history, e.g. right after setContent)
+    setStatusChanged(StatusChange::ModifyChanged);
+    // no reparse here: the shared document keeps its own states consistent;
+    // the view only rebuilds its fold ranges from them
+    rescanCodeBlocks();
+    onGutterChanged();
+    updateVScrollbar();
+    invalidate();
 }
 
 bool QSynEdit::isSpaceChar(const QChar &ch) const
@@ -5065,14 +6351,14 @@ void QSynEdit::startParseLine(Syntaxer *syntaxer, int lineIndex, const QString l
 
 void QSynEdit::moveCaretHorz(int deltaX, bool isSelection)
 {
-    CharPos posDst = caretXY();
+    CharPos dstPos = caretPos();
     QString s = lineText();
-    int nLineLen = s.length();
+    int lineLen = s.length();
     if (!isSelection && selAvail() && (deltaX!=0)) {
         if (deltaX<0)
-            posDst = selBegin();
+            dstPos = selBegin();
         else
-            posDst = selEnd();
+            dstPos = selEnd();
     } else {
         if (mOptions.testFlag(EditorOption::AltSetsColumnMode)) {
             if (qApp->keyboardModifiers().testFlag(Qt::AltModifier) && !mReadOnly) {
@@ -5082,69 +6368,75 @@ void QSynEdit::moveCaretHorz(int deltaX, bool isSelection)
         }
 
         // only moving or selecting one char can change the line
-        //bool bChangeY = !mOptions.testFlag(SynEditorOption::eoScrollPastEol);
-        bool bChangeY=true;
-        int glyphIndex = mDocument->charToGlyphIndex(posDst.line,posDst.ch);
-        if (bChangeY && (deltaX == -1) && (glyphIndex==0) && (posDst.line > 0)) {
+        //bool changeY = !mOptions.testFlag(SynEditorOption::eoScrollPastEol);
+        bool changeY=true;
+        int glyphIndex = mDocument->charToGlyphIndex(dstPos.line,dstPos.ch);
+        int displayLineLen = getDisplayStringAtLine(dstPos.line).length();
+        PCodeBlock block = foldStartAtLine(dstPos.line);
+        bool hasVirtualEnd = foldHasHiddenLines(block) && !foldEndLineVisible(block);
+        if (deltaX == 1 && dstPos.ch == lineLen && hasVirtualEnd) {
+            dstPos.ch = displayLineLen;
+        } else if (deltaX == -1 && dstPos.ch == displayLineLen && hasVirtualEnd) {
+            dstPos.ch = lineLen;
+        } else if (changeY && (deltaX == -1) && (glyphIndex==0) && (dstPos.line > 0)) {
             // end of previous line
             if (mActiveSelectionMode==SelectionMode::Column) {
                 return;
             }
-            int row = lineToRow(posDst.line);
-            row--;
-            int line = rowToLine(row);
-            if (line!=posDst.line && line>=0) {
-                posDst.line = line;
-                posDst.ch = getDisplayStringAtLine(posDst.line).length();
+            int line = mRowIndex.prevVisibleLine(dstPos.line);
+            if (line>=0 && line!=dstPos.line) {
+                dstPos.line = line;
+                PCodeBlock previousBlock = foldStartAtLine(line);
+                if (foldHasHiddenLines(previousBlock)
+                        && !foldEndLineVisible(previousBlock))
+                    dstPos.ch = getDisplayStringAtLine(line).length();
+                else
+                    dstPos.ch = mDocument->getLine(line).length();
             }
-        } else if (bChangeY && (deltaX == 1) && (glyphIndex >= mDocument->glyphCount(posDst.line)) && (posDst.line < mDocument->count()-1)) {
+        } else if (changeY && (deltaX == 1) && (glyphIndex >= mDocument->glyphCount(dstPos.line)) && (dstPos.line < mDocument->count()-1)) {
             // start of next line
             if (mActiveSelectionMode==SelectionMode::Column) {
                 return;
             }
-            int row = lineToRow(posDst.line);
-            row++;
-            int line = rowToLine(row);
-            if (line!=posDst.line && line<=mDocument->count()) {
-                posDst.line = line;
-                posDst.ch = 0;
+            int line = mRowIndex.nextVisibleLine(dstPos.line);
+            if (line>=0) {
+                dstPos.line = line;
+                dstPos.ch = 0;
             }
         } else {
-            posDst.ch = std::max(0, mDocument->glyphStartChar(posDst.line, glyphIndex + deltaX));
+            dstPos.ch = std::max(0, mDocument->glyphStartChar(dstPos.line, glyphIndex + deltaX));
             // don't go past last char when ScrollPastEol option not set
-            if ((deltaX > 0) && bChangeY)
-              posDst.ch = std::min(posDst.ch, nLineLen);
+            if ((deltaX > 0) && changeY)
+              dstPos.ch = std::min(dstPos.ch, lineLen);
         }
     }
     // set caret and block begin / end
     beginInternalChanges();
     //ensureCaretVisible();
-    moveCaretAndSelection(caretXY(), posDst, isSelection);
+    moveCaretAndSelection(caretPos(), dstPos, isSelection);
     endInternalChanges();
 }
 
 void QSynEdit::moveCaretVert(int deltaY, bool isSelection)
 {
-    DisplayCoord ptO = displayXY();
-    DisplayCoord ptDst = ptO;
-    if (!isSelection && selAvail()) {
-        if (deltaY<0)
-            ptDst = bufferToDisplayPos(selBegin());
-        else
-            ptDst = bufferToDisplayPos(selEnd());
-    }
-    ptDst.row+=deltaY;
+    VisualPos originCoord = displayXY();
+    // when collapsing a selection, the vertical move starts from its edge
+    CharPos startPos = caretPos();
+    if (!isSelection && selAvail())
+        startPos = (deltaY<0) ? selBegin() : selEnd();
 
-    if (deltaY >= 0) {
-        ptDst.row = std::min(ptDst.row, displayLineCount());
-    } else {
-        ptDst.row = std::max(ptDst.row, 1);
-    }
+    // walk segment by segment from the start position: exact at any sweep
+    // state (each crossed line's layout is computed on demand) and
+    // independent of the global row mapping
+    int line = startPos.line;
+    int segment, x;
+    charToSegmentCoord(line, startPos.ch, segment, x);
+    int steps = 0;
+    while (steps < deltaY && advanceLineSegment(line, segment))
+        steps++;
+    while (steps > deltaY && retreatLineSegment(line, segment))
+        steps--;
 
-    if (ptO.row != ptDst.row) {
-        if (mOptions.testFlag(EditorOption::KeepCaretX))
-            ptDst.x = mLastCaretColumn;
-    }
     if (mOptions.testFlag(EditorOption::AltSetsColumnMode)) {
         if (qApp->keyboardModifiers().testFlag(Qt::AltModifier) && !mReadOnly)
             setActiveSelectionMode(SelectionMode::Column);
@@ -5152,62 +6444,85 @@ void QSynEdit::moveCaretVert(int deltaY, bool isSelection)
             setActiveSelectionMode(SelectionMode::Normal);
     }
 
-    CharPos posDst;
-    if (ptDst.row == ptO.row && isSelection && deltaY!=0) {
-        if (ptDst.row==1 && mDocument->count()>1) {
-            posDst = fileBegin();
-        } else {
-            posDst = fileEnd();
-        }
-    } else
-        posDst = displayToBufferPos(ptDst);
+    CharPos dstPos;
+    if (steps == 0 && isSelection && deltaY != 0) {
+        // at the document boundary with an active selection: select to the
+        // file begin/end (legacy behavior)
+        if (deltaY < 0)
+            dstPos = fileBegin();
+        else
+            dstPos = fileEnd();
+    } else {
+        if (steps != 0 && mOptions.testFlag(EditorOption::KeepCaretX))
+            x = mLastCaretX;
+        dstPos = CharPos{segmentCoordToChar(line, segment, x), line};
+    }
 
     if (mActiveSelectionMode==SelectionMode::Column) {
-        int w=mDocument->lineWidth(posDst.line);
-        if (w+1<ptO.x)
+        int w=lineWidth(dstPos.line);
+        if (w+1<originCoord.x)
             return;
     }
 
-    int SaveLastCaretX = mLastCaretColumn;
+    int saveLastCaretX = mLastCaretX;
 
     // set caret and block begin / end
     beginInternalChanges();
     //ensureCaretVisible();
-    moveCaretAndSelection(caretXY(), posDst, isSelection);
+    moveCaretAndSelection(caretPos(), dstPos, isSelection);
     endInternalChanges();
 
-    // Restore fLastCaretX after moving caret, since
-    // UpdateLastCaretX, called by SetCaretXYEx, changes them. This is the one
-    // case where we don't want that.
-    mLastCaretColumn = SaveLastCaretX;
+    // Restore mLastCaretX after moving caret, since
+    // updateLastCaretX, called by internalSetCaretPos, changes it. This is the
+    // one case where we don't want that.
+    mLastCaretX = saveLastCaretX;
 }
 
-void QSynEdit::moveCaretAndSelection(const CharPos &ptBefore, const CharPos &ptAfter, bool isSelection, bool ensureCaretVisible)
+void QSynEdit::moveCaretAndSelection(const CharPos &before, const CharPos &after, bool isSelection, bool ensureCaretVisible)
 {
     beginInternalChanges();
     if (isSelection) {
         if (!selAvail())
-          internalSetSelBegin(ptBefore);
-        internalSetSelEnd(ptAfter);
+          internalSetSelBegin(before);
+        internalSetSelEnd(after);
     } else
-        internalSetSelBegin(ptAfter);
-    internalSetCaretXY(ptAfter,ensureCaretVisible);
+        internalSetSelBegin(after);
+    internalSetCaretPos(after,ensureCaretVisible);
     endInternalChanges();
 }
 
 void QSynEdit::moveCaretToLineStart(bool isSelection)
 {
     int newX;
+    if (mOptions.testFlag(EditorOption::WordWrap)) {
+        // home goes to the wrap segment's start
+        int segment = wrapSegmentOfChar(mCaretLine, mCaretCh);
+        int segStart = wrapLayout(mCaretLine).segmentStartChars[segment];
+        if (mOptions.testFlag(EditorOption::EnhanceHomeKey)) {
+            QString s = mDocument->getLine(mCaretLine);
+            int first_nonblank = segStart;
+            int maxX = wrapSegmentEndChar(mCaretLine, segment);
+            while ((first_nonblank < maxX) && (s[first_nonblank] == ' ' || s[first_nonblank] == '\t')) {
+                first_nonblank++;
+            }
+            newX = mCaretCh;
+            if ((newX > first_nonblank) || (newX == segStart))
+                newX = first_nonblank;
+            else
+                newX = segStart;
+        } else
+            newX = segStart;
+    } else
     // home key enhancement
     if (mOptions.testFlag(EditorOption::EnhanceHomeKey)) {
-        QString s = mDocument->getLine(mCaretY);
+        QString s = mDocument->getLine(mCaretLine);
 
         int first_nonblank = 0;
-        int vMaxX = s.length();
-        while ((first_nonblank < vMaxX) && (s[first_nonblank] == ' ' || s[first_nonblank] == '\t')) {
+        int maxX = s.length();
+        while ((first_nonblank < maxX) && (s[first_nonblank] == ' ' || s[first_nonblank] == '\t')) {
             first_nonblank++;
         }
-        newX = mCaretX;
+        newX = mCaretCh;
 
         if ((newX > first_nonblank)
                 || (newX == 0))
@@ -5216,33 +6531,51 @@ void QSynEdit::moveCaretToLineStart(bool isSelection)
             newX = 0;
     } else
         newX = 0;
-    moveCaretAndSelection(caretXY(), CharPos{newX, mCaretY}, isSelection);
+    moveCaretAndSelection(caretPos(), CharPos{newX, mCaretLine}, isSelection);
 }
 
 void QSynEdit::moveCaretToLineEnd(bool isSelection, bool ensureCaretVisible)
 {
-    int vNewX;
-    if (mOptions.testFlag(EditorOption::EnhanceEndKey)) {
-        QString vText = lineText();
-        int vLastNonBlank = vText.length()-1;
-        int vMinX = 0;
-        while ((vLastNonBlank >= vMinX) && (vText[vLastNonBlank] == ' ' || vText[vLastNonBlank] =='\t'))
-            vLastNonBlank--;
-        vNewX = mCaretX;
-        if ((vNewX <= vLastNonBlank) || (vNewX == vText.length()))
-            vNewX = vLastNonBlank+1;
-        else
-            vNewX = vText.length();
+    int newX;
+    if (mOptions.testFlag(EditorOption::WordWrap)) {
+        // end goes to the wrap segment's end
+        int segment = wrapSegmentOfChar(mCaretLine, mCaretCh);
+        int segEnd = wrapSegmentEndChar(mCaretLine, segment);
+        if (mOptions.testFlag(EditorOption::EnhanceEndKey)) {
+            QString text = lineText();
+            int lastNonBlank = segEnd-1;
+            int minX = wrapLayout(mCaretLine).segmentStartChars[segment];
+            while ((lastNonBlank >= minX) && (text[lastNonBlank] == ' ' || text[lastNonBlank] =='\t'))
+                lastNonBlank--;
+            newX = mCaretCh;
+            if ((newX <= lastNonBlank) || (newX == segEnd))
+                newX = lastNonBlank+1;
+            else
+                newX = segEnd;
+        } else
+            newX = segEnd;
     } else
-        vNewX = lineText().length();
-    moveCaretAndSelection(caretXY(), CharPos{vNewX, mCaretY}, isSelection, ensureCaretVisible);
+    if (mOptions.testFlag(EditorOption::EnhanceEndKey)) {
+        QString text = lineText();
+        int lastNonBlank = text.length()-1;
+        int minX = 0;
+        while ((lastNonBlank >= minX) && (text[lastNonBlank] == ' ' || text[lastNonBlank] =='\t'))
+            lastNonBlank--;
+        newX = mCaretCh;
+        if ((newX <= lastNonBlank) || (newX == text.length()))
+            newX = lastNonBlank+1;
+        else
+            newX = text.length();
+    } else
+        newX = lineText().length();
+    moveCaretAndSelection(caretPos(), CharPos{newX, mCaretLine}, isSelection, ensureCaretVisible);
 }
 
 void QSynEdit::doGotoBlockStart(bool isSelection)
 {
     //todo: handle block other than {}
     CharPos blockStart;
-    CharPos currentPos = caretXY();
+    CharPos currentPos = caretPos();
     if (currentPos.ch>0) {
         CharPos prevPos{currentPos.ch-1,currentPos.line};
         if (charAt(prevPos)=='{')
@@ -5251,9 +6584,11 @@ void QSynEdit::doGotoBlockStart(bool isSelection)
     if (getContainingBlockStart(currentPos, blockStart)) {
         blockStart.ch++;
         if (!isSelection)
-            setCaretXY(blockStart);
-        else
-            setCaretAndSelection(blockStart, blockStart, caretXY());
+            setCaretPos(blockStart);
+        else {
+            setActiveSelectionMode(SelectionMode::Normal);
+            setCaretAndSelection(blockStart, blockStart, caretPos());
+        }
     }
 }
 
@@ -5261,14 +6596,16 @@ void QSynEdit::doGotoBlockEnd(bool isSelection)
 {
     //todo: handle block other than {}
     CharPos blockEnd;
-    CharPos currentPos = caretXY();
+    CharPos currentPos = caretPos();
     if (charAt(currentPos)=='}')
         currentPos.ch++;
     if (getContainingBlockEnd(currentPos, blockEnd)) {
         if (!isSelection)
-            setCaretXY(blockEnd);
-        else
-            setCaretAndSelection(blockEnd, blockEnd, caretXY());
+            setCaretPos(blockEnd);
+        else {
+            setActiveSelectionMode(SelectionMode::Normal);
+            setCaretAndSelection(blockEnd, blockEnd, caretPos());
+        }
     }
 }
 
@@ -5276,18 +6613,22 @@ void QSynEdit::doGotoEditorStart(bool isSelection)
 {
     CharPos newPos{fileBegin()};
     if (!isSelection)
-        setCaretXY(newPos);
-    else
-        setCaretAndSelection(newPos, newPos, caretXY());
+        setCaretPos(newPos);
+    else {
+        setActiveSelectionMode(SelectionMode::Normal);
+        setCaretAndSelection(newPos, newPos, caretPos());
+    }
 }
 
 void QSynEdit::doGotoEditorEnd(bool isSelection)
 {
     CharPos newPos{fileEnd()};
     if (!isSelection)
-        setCaretXY(newPos);
-    else
-        setCaretAndSelection(newPos, newPos, caretXY());
+        setCaretPos(newPos);
+    else {
+        setActiveSelectionMode(SelectionMode::Normal);
+        setCaretAndSelection(newPos, newPos, caretPos());
+    }
 }
 
 void QSynEdit::doDeleteSelection()
@@ -5309,33 +6650,39 @@ void QSynEdit::doSetSelTextPrimitive(const QStringList &text)
     CharPos startPos = selBegin();
     CharPos endPos = selEnd();
     bool selChanged = false;
-    if (selAvail()) {
+    if (hasSelContent()) {
         if (!mUndoing && !text.isEmpty()) {
             beginEditing();
             groupUndo=true;
         }
+        // compute the band's display x before the deletion: afterwards the
+        // recorded positions may point past the shortened lines. The left
+        // edge is preserved by the deletion, so re-mapping it later is safe.
+        int xBegin = 0;
+        int xEnd = 0;
+        if (mode == SelectionMode::Column) {
+            xBegin = charToGlyphLeft(startPos.line,startPos.ch);
+            xEnd = charToGlyphLeft(endPos.line,endPos.ch);
+        }
         doDeleteText(startPos,endPos,activeSelectionMode());
         if (mode == SelectionMode::Column) {
-            int xBegin = charToGlyphLeft(startPos.line,startPos.ch);
-            int xEnd = charToGlyphLeft(endPos.line,endPos.ch);
-            int x;
-            if (xBegin<xEnd) {
-                internalSetCaretXY(startPos);
-                x=xBegin;
-            } else {
-                internalSetCaretXY(endPos);
-                x=xEnd;
-            }
+            CharPos caretTarget;
+            if (xBegin<xEnd)
+                caretTarget = startPos;
+            else
+                caretTarget = endPos;
+            int x = charToGlyphLeft(caretTarget.line, caretTarget.ch);
+            internalSetCaretPos(caretTarget);
             startPos.ch = xposToGlyphStartChar(startPos.line, x);
             endPos.ch = xposToGlyphStartChar(endPos.line, x);
             internalSetSelBegin(startPos);
             internalSetSelEnd(endPos);
         } else
-            setCaretXY(startPos);
+            setCaretPos(startPos);
         selChanged = true;
     }
     if (!text.isEmpty()) {
-        doInsertText(caretXY(),text,mode,mSelectionBegin.line,mSelectionEnd.line);
+        doInsertText(caretPos(),text,mode,mSelectionBegin.line,mSelectionEnd.line);
     }
     if (groupUndo) {
         endEditing();
@@ -5352,7 +6699,7 @@ void QSynEdit::doSetSelText(const QString &value)
         if (blockBeginned)
             endEditing();
     });
-    if (selAvail()) {
+    if (hasSelContent()) {
       beginEditing();
       blockBeginned = true;
     }
@@ -5363,39 +6710,115 @@ void QSynEdit::doSetSelText(const QString &value)
     doSetSelTextPrimitive(splitStrings(value));
 }
 
-int QSynEdit::searchReplace(const QString &sSearch, const QString &sReplace,
-                            const CharPos & scopeBegin,
-                            const CharPos & scopeEnd,
-                            CharPos& newScopeEnd,
-                            SearchOptions sOptions, Searcher *searchEngine,
-                    SearchMatchedProc matchedCallback, SearchConfirmAroundProc confirmAroundCallback)
+static CharPos positionAfterReplacement(
+        CharPos pos, const DocumentMatch &match, const QStringList &replacementLines)
 {
-    if (!searchEngine)
+    CharPos matchEnd{match.start.ch + match.length, match.start.line};
+    if (pos < match.start)
+        return pos;
+    int addedLines = replacementLines.size() - 1;
+    if (pos.line == match.start.line && pos.ch <= matchEnd.ch) {
+        if (replacementLines.size() == 1)
+            return CharPos{match.start.ch + replacementLines.constFirst().size(),
+                           match.start.line};
+        return CharPos{replacementLines.constLast().size(),
+                       match.start.line + addedLines};
+    }
+    if (pos.line == matchEnd.line) {
+        if (replacementLines.size() == 1) {
+            pos.ch += replacementLines.constFirst().size() - match.length;
+        } else {
+            pos.ch = replacementLines.constLast().size() + pos.ch - matchEnd.ch;
+            pos.line += addedLines;
+        }
+    } else if (pos.line > matchEnd.line) {
+        pos.line += addedLines;
+    }
+    return pos;
+}
+
+std::optional<ReplacementResult> QSynEdit::replaceMatch(
+        const DocumentMatch &match, const QString &replacement)
+{
+    CharPos end{match.start.ch + match.length, match.start.line};
+    if (mReadOnly || match.documentVersion != mDocument->contentVersion()
+            || !validInDoc(match.start) || !validInDoc(end))
+        return std::nullopt;
+
+    internalSetSelBegin(match.start);
+    internalSetSelEnd(end);
+    bool caretAtStart = caretPos() == match.start;
+    internalSetCaretPos(caretAtStart ? match.start : end);
+    bool oldAutoIndent = mOptions.testFlag(EditorOption::AutoIndent);
+    mOptions.setFlag(EditorOption::AutoIndent, false);
+    auto restoreOption = finally([this, oldAutoIndent] {
+        mOptions.setFlag(EditorOption::AutoIndent, oldAutoIndent);
+    });
+    doSetSelText(replacement);
+    if (caretAtStart)
+        setCaretPos(match.start);
+    return ReplacementResult{caretPos(), selBegin(), selEnd(), fileEnd()};
+}
+
+int QSynEdit::replaceAll(DocumentSearchSession &session, const QString &replacement)
+{
+    if (mReadOnly || session.document() != mDocument)
+        return 0;
+    QVector<QPair<DocumentMatch, QString>> replacements;
+    CharPos from = session.scope().begin;
+    while (true) {
+        auto match = session.findNext(from, SearchDirection::Forward, WrapMode::Never);
+        if (!match)
+            break;
+        replacements.append(qMakePair(*match, session.replacementText(*match, replacement)));
+        from = match->start;
+        from.ch += match->length;
+        if (match->length == 0)
+            from.ch++;
+    }
+    if (replacements.isEmpty())
         return 0;
 
-    Q_ASSERT(scopeBegin<=scopeEnd);
+    beginInternalChanges();
+    beginEditing();
+    auto finish = finally([this] {
+        endInternalChanges();
+        endEditing();
+    });
+    for (int i = replacements.size() - 1; i >= 0; --i) {
+        DocumentMatch match = replacements.at(i).first;
+        match.documentVersion = mDocument->contentVersion();
+        replaceMatch(match, replacements.at(i).second);
+    }
+    return replacements.size();
+}
+
+int QSynEdit::searchReplace(const QString &searchText, const QString &replaceWith,
+                            const CharPos &scopeBegin,
+                            const CharPos &scopeEnd,
+                            CharPos& newScopeEnd,
+                            SearchOptions options, Searcher *searchEngine,
+                            SearchMatchedProc matchedCallback,
+                            SearchConfirmAroundProc confirmAroundCallback)
+{
+    if (!searchEngine || searchText.isEmpty())
+        return 0;
+    Q_ASSERT(scopeBegin <= scopeEnd);
     Q_ASSERT(validInDoc(scopeBegin));
     Q_ASSERT(validInDoc(scopeEnd));
-    // can't search for or replace an empty string
-    if (sSearch.isEmpty()) {
-        return 0;
-    }
-    int result = 0;
 
-    bool backwards = sOptions.testFlag(ssoBackwards);
-    bool searchInWholeDoc = (
-                scopeBegin == fileBegin()
-                && scopeEnd == fileEnd());
-    // from caret only in effect if searching in whole document
-    bool fromCaret = sOptions.testFlag(ssoFromCaret) && searchInWholeDoc;
+    bool backwards = options.testFlag(ssoBackwards);
+    SearchDirection direction = backwards
+            ? SearchDirection::Backward : SearchDirection::Forward;
+    bool searchInWholeDoc = scopeBegin == fileBegin() && scopeEnd == fileEnd();
+    bool fromCaret = options.testFlag(ssoFromCaret) && searchInWholeDoc;
     bool wrapped = false;
-    CharPos posCurrent;
     CharPos posBegin = scopeBegin;
     CharPos posEnd = scopeEnd;
     newScopeEnd = scopeEnd;
     if (fromCaret) {
-        if (selBegin() == caretXY() || selEnd() == caretXY()) {
-            if (sOptions.testFlag(ssoIncludeCurrentSelection)) {
+        if (selBegin() == caretPos() || selEnd() == caretPos()) {
+            if (options.testFlag(ssoIncludeCurrentSelection)) {
                 if (backwards)
                     posEnd = std::max(selBegin(), selEnd());
                 else
@@ -5408,235 +6831,132 @@ int QSynEdit::searchReplace(const QString &sSearch, const QString &sReplace,
             }
         } else {
             if (backwards)
-                posEnd = caretXY();
+                posEnd = caretPos();
             else
-                posBegin = caretXY();
+                posBegin = caretPos();
         }
     }
-    if (backwards)
-        posCurrent = posEnd;
-    else
-        posCurrent = posBegin;
-    CharPos origCurrent{posCurrent};
-    // initialize the search engine
-    searchEngine->setOptions(sOptions);
-    searchEngine->setPattern(sSearch);
-    // search while the current search position is inside of the search range
-    bool dobatchReplace = false;
-    {
-        auto action = finally([&,this]{
-            if (dobatchReplace) {
-                endInternalChanges();
-                endEditing();
-            }
-        });
-        int i;
-        // If it's a search only we can leave the procedure now.
-        SearchAction searchAction = SearchAction::Exit;
-        while ((posCurrent.line >= posBegin.line) && (posCurrent.line <= posEnd.line)) {
-            int nInLine = searchEngine->findAll(mDocument->getLine(posCurrent.line));
-            int iResultOffset = 0;
-            int totalLineOffset = 0;
-            if (backwards)
-                i = searchEngine->resultCount()-1;
-            else
-                i = 0;
-            // Operate on all results in this line.
-            QSet<int> tokenBorders;
-            if (nInLine>0 && sOptions.testFlag(ssoWholeWord)) {
-                tokenBorders = getTokenBorders(posCurrent.line);
-            }
-            while (nInLine > 0) {
-                // An occurrence may have been replaced with a text of different length
-                int chFound = searchEngine->result(i) + iResultOffset;
-                int searchLen = searchEngine->length(i);
-                if (backwards)
-                    i--;
-                else
-                    i++;
-                nInLine--;
-                // Is the search result entirely in the search range?
-                bool isInValidSearchRange = true;
-                int first = chFound;
-                int last = chFound + searchLen;
-//                    qDebug()<<ptStart.line<<ptStart.ch<<ptEnd.line<<ptEnd.ch<<ptCurrent.line<<first<<last;
-                if  ((searchLen==0) &&
-                     (((posCurrent.line == posBegin.line) && (first == posBegin.ch) && !backwards)
-                      ||  ((posCurrent.line == posEnd.line) && (last == posEnd.ch) && backwards))
-                     ) {
-                    isInValidSearchRange = false;
-                } else if (((posCurrent.line == posBegin.line) && (first < posBegin.ch)) ||
-                        ((posCurrent.line == posEnd.line) && (last > posEnd.ch))) {
-                    isInValidSearchRange = false;
-                }
-                if (!isInValidSearchRange)
-                    continue;
-                if (sOptions.testFlag(ssoWholeWord) && first != last) {
-                    if (!tokenBorders.contains(first)
-                            || !tokenBorders.contains(last))
-                        continue;
-                }
-                result++;
-                // Select the text, so the user can see it in the OnReplaceText event
-                // handler or as the search result.
-                posCurrent.ch = chFound;
-                internalSetSelBegin(posCurrent);
-                posCurrent.ch += searchLen;
-                internalSetSelEnd(posCurrent);
 
-                if (backwards)
-                    internalSetCaretXY(selBegin());
-                else
-                    internalSetCaretXY(selEnd());
+    CharPos from = backwards ? posEnd : posBegin;
+    CharPos origCurrent = from;
+    SearchQuery query{searchText, dynamic_cast<RegexSearcher *>(searchEngine) != nullptr,
+                      options.testFlag(ssoMatchCase), options.testFlag(ssoWholeWord)};
+    DocumentSearchSession session(mDocument, query, {posBegin, posEnd});
+    int result = 0;
+    bool batchReplace = false;
+    auto finishBatch = finally([this, &batchReplace] {
+        if (batchReplace) {
+            endInternalChanges();
+            endEditing();
+        }
+    });
+    SearchAction searchAction = SearchAction::Exit;
 
-                QString replaceText = searchEngine->replace(selText(), sReplace);
-                if (searchAction == SearchAction::ReplaceAndExit) {
-                    searchAction = SearchAction::Exit;
-                } else if (searchAction != SearchAction::ReplaceAll
-                        && matchedCallback && !dobatchReplace) {
-                    searchAction = matchedCallback(
-                                selText(),replaceText,
-                                CharPos{chFound,posCurrent.line},
-                                searchLen);
-                }
-                if (searchAction == SearchAction::Exit) {
-                    return result;
-                } else if (searchAction == SearchAction::Skip) {
-                    continue;
-                } else if (searchAction == SearchAction::Replace
-                           || searchAction == SearchAction::ReplaceAndExit
-                           || searchAction == SearchAction::ReplaceAll) {
-                    if (!dobatchReplace &&
-                            (searchAction == SearchAction::ReplaceAll) ){
-                        beginInternalChanges();
-                        beginEditing();
-                        dobatchReplace = true;
-                    }
-                    bool oldAutoIndent = mOptions.testFlag(EditorOption::AutoIndent);
-                    mOptions.setFlag(EditorOption::AutoIndent,false);
-                    doSetSelText(replaceText);
-                    int nReplaceLen = replaceText.length();
-                    totalLineOffset += nReplaceLen - searchLen;
-                    // fix the caret position and the remaining results
-                    if (backwards) {
-                        setCaretX(chFound);
-                    } else {
-                        if ((searchLen != nReplaceLen)) {
-                            iResultOffset += nReplaceLen - searchLen;
-                            if (posEnd != fileEnd()  && posCurrent.line == posEnd.line) {
-                                posEnd.ch += nReplaceLen - searchLen;
-                            }
-                        }
-                    }
-                    if (searchLen != nReplaceLen && newScopeEnd.line == posCurrent.line)
-                        newScopeEnd.ch += nReplaceLen - searchLen;
-                    mOptions.setFlag(EditorOption::AutoIndent,oldAutoIndent);
-                }
-            }
-            if (fromCaret && totalLineOffset!=0 && origCurrent.line==posCurrent.line) {
-                if (backwards != wrapped)
-                    origCurrent.ch += totalLineOffset;
-            }
-
-            // search next / previous line
+    while (true) {
+        auto match = session.findNext(from, direction, WrapMode::Never);
+        if (!match) {
+            if (!fromCaret || wrapped || !options.testFlag(ssoWrapAround))
+                break;
+            if (confirmAroundCallback && !confirmAroundCallback())
+                break;
+            wrapped = true;
             if (backwards) {
-                posCurrent.line--;
+                session.setScope({origCurrent, scopeEnd});
+                from = scopeEnd;
             } else {
-                posCurrent.line++;
+                session.setScope({scopeBegin, origCurrent});
+                from = scopeBegin;
             }
-            if ((posCurrent.line < posBegin.line) || (posCurrent.line > posEnd.line)) {
-                if (fromCaret && !wrapped){ //wrap around, should happen only once
-                    if (!sOptions.testFlag(ssoWrapAround)) {
-                        break;
-                    } else {
-                        if (confirmAroundCallback && !confirmAroundCallback())
-                            break;
-                    }
-                    //search start from cursor, search has finished but no result founds
-                    wrapped = true;
-                    posBegin = scopeBegin;
-                    posEnd = scopeEnd;
-                    if (backwards) {
-                        posBegin = origCurrent;
-                        posCurrent = posEnd;
-                    } else {
-                        posEnd= origCurrent;
-                        posCurrent = posBegin;
-                    }
-                } else
-                    break;
+            continue;
+        }
+
+        result++;
+        CharPos matchEnd{match->start.ch + match->length, match->start.line};
+        internalSetSelBegin(match->start);
+        internalSetSelEnd(matchEnd);
+        internalSetCaretPos(backwards ? match->start : matchEnd);
+        QString replaceText = session.replacementText(*match, replaceWith);
+        if (searchAction == SearchAction::ReplaceAndExit) {
+            searchAction = SearchAction::Exit;
+        } else if (searchAction != SearchAction::ReplaceAll
+                   && matchedCallback && !batchReplace) {
+            searchAction = matchedCallback(selText(), replaceText,
+                                           match->start, match->length);
+        }
+        if (searchAction == SearchAction::Exit)
+            return result;
+
+        bool replace = searchAction == SearchAction::Replace
+                || searchAction == SearchAction::ReplaceAndExit
+                || searchAction == SearchAction::ReplaceAll;
+        if (replace) {
+            if (!batchReplace && searchAction == SearchAction::ReplaceAll) {
+                beginInternalChanges();
+                beginEditing();
+                batchReplace = true;
             }
+            std::optional<ReplacementResult> replacementResult = replaceMatch(*match, replaceText);
+            if (replacementResult) {
+                QStringList replacementLines = splitStrings(replaceText);
+                newScopeEnd = positionAfterReplacement(newScopeEnd, *match, replacementLines);
+                SearchRange range = session.scope();
+                range.end = positionAfterReplacement(range.end, *match, replacementLines);
+                session.setScope(range);
+                if (fromCaret && !wrapped)
+                    origCurrent = positionAfterReplacement(origCurrent, *match, replacementLines);
+                from = replacementResult->caret;
+            } else {
+                from = backwards ? match->start : matchEnd;
+            }
+        } else {
+            from = backwards ? match->start : matchEnd;
+        }
+
+        if (match->length == 0) {
+            if (backwards)
+                from.ch = match->start.ch - 1;
+            else
+                from.ch++;
         }
     }
     return result;
 }
 
-void QSynEdit::properSetLine(int line, const QString &sLineText, bool parseToEnd)
+void QSynEdit::properSetLine(int line, const QString &lineText, bool parseToEnd)
 {
-    mDocument->putLine(line,sLineText);
-    reparseLines(line, line + 1, parseToEnd && mSyntaxer->needsLineState());
+    mDocument->putLine(line, lineText, parseToEnd);
 }
 
-void QSynEdit::properInsertLine(int line, const QString &sLineText, bool parseToEnd)
+void QSynEdit::properInsertLine(int line, const QString &lineText, bool parseToEnd)
 {
-    mDocument->insertLine(line, sLineText);
-    processCodeBlocksOnLinesInserted(line,1);
-    if (parseToEnd)
-        onLinesInserted(line, 1);
-    else
-        reparseLines(line,line+1, false);
-    emit linesInserted(line, 1);
-    updateVScrollbar();
-    //we must invalidate whole editor to properly render contents
-    invalidateLines(line,INT_MAX);
+    mDocument->insertLine(line, lineText, parseToEnd);
 }
 
 void QSynEdit::properDeleteLines(int line, int count, bool parseToEnd)
 {
     if (count<=0)
         return;
-    mDocument->deleteLines(line, count);
-    processFoldsOnLinesDeleted(line, count);
-    if (parseToEnd)
-        onLinesDeleted(line,count);
-    emit linesDeleted(line,count);
-    updateVScrollbar();
-
-    //we must invalidate whole editor to properly render contents
-    invalidateLines(line,INT_MAX);
+    mDocument->deleteLines(line, count, parseToEnd);
 }
 
 void QSynEdit::properInsertLines(int line, int count, bool parseToEnd)
 {
     if (count<=0)
         return;
-    mDocument->insertLines(line, count);
-    processCodeBlocksOnLinesInserted(line, count);
-    if (parseToEnd)
-        onLinesInserted(line,count);
-    else
-        reparseLines(line,line+count, false);
-    emit linesInserted(line, count);
-    updateVScrollbar();
-    //we must invalidate whole editor to properly render contents
-    invalidateLines(line,INT_MAX);
+    mDocument->insertLines(line, count, parseToEnd);
 }
 
 void QSynEdit::properMoveLine(int from, int to, bool parseToEnd)
 {
     if (from==to)
         return;
-    mDocument->moveLine(from, to);
-    processFoldsOnLineMoved(from,to);
-    int minLine = std::min(from,to);
-    int maxLine = std::max(from,to);
-    reparseLines(minLine, maxLine+1, parseToEnd && mSyntaxer->needsLineState());
-    emit lineMoved(from, to);
-    updateVScrollbar();
+    mDocument->moveLine(from, to, parseToEnd);
 }
 
 void QSynEdit::doDeleteText(CharPos startPos, CharPos endPos, SelectionMode mode)
 {
+    startPos = documentPositionForFoldCaret(startPos);
+    endPos = documentPositionForFoldCaret(endPos);
     Q_ASSERT(validInDoc(startPos));
     Q_ASSERT(validInDoc(endPos));
     Q_ASSERT(endPos >= startPos);
@@ -5660,6 +6980,7 @@ void QSynEdit::doDeleteText(CharPos startPos, CharPos endPos, SelectionMode mode
 //        }
 //    }
     QStringList deleted=getContent(startPos,endPos,mode);
+    QList<int> perLineLeftChars;
     beginEditing();
     switch(mode) {
     case SelectionMode::Normal:
@@ -5676,7 +6997,7 @@ void QSynEdit::doDeleteText(CharPos startPos, CharPos endPos, SelectionMode mode
                 properDeleteLines(startPos.line+1, endPos.line - startPos.line, false);
             }
             properSetLine(startPos.line,newString,true);
-            setCaretXY(startPos);
+            setCaretPos(startPos);
         }
         break;
     case SelectionMode::Column:
@@ -5693,6 +7014,7 @@ void QSynEdit::doDeleteText(CharPos startPos, CharPos endPos, SelectionMode mode
             int l = xposToGlyphStartChar(i,xFrom);
             int r = xposToGlyphStartChar(i,xTo);
             QString s = mDocument->getLine(i);
+            perLineLeftChars.append(l);
             s.remove(l,r-l);
             properSetLine(i,s, i==lastLine);
         }
@@ -5703,17 +7025,32 @@ void QSynEdit::doDeleteText(CharPos startPos, CharPos endPos, SelectionMode mode
         newStartPos.ch = xposToGlyphStartChar(newStartPos.line,xFrom);
         newEndPos.line = lastLine;
         newEndPos.ch = xposToGlyphStartChar(newEndPos.line, xFrom);
-        setCaretAndSelection(newStartPos,newStartPos,newEndPos);
+        // keep the column mode: deletion leaves a zero-width column
+        // selection (i.e. a column cursor)
+        beginInternalChanges();
+        internalSetCaretPos(newStartPos);
+        internalSetSelBegin(newStartPos);
+        internalSetSelEnd(newEndPos);
+        endInternalChanges();
         // Column deletion never removes a line entirely, so no mark
         // updating is needed here.
         break;
     }
     }
-    addChangeToUndo(ChangeReason::Delete,
-            startPos,
-            endPos,
-            deleted,
-            mode);
+    if (mode == SelectionMode::Column) {
+        // the per-line left edges are lost as soon as the glyphs are
+        // gone (they can not be derived from the band afterwards), so
+        // record them in a dedicated undo item
+        if (!mUndoing)
+            mUndoList->addColumnDeleteChange(startPos, endPos, deleted,
+                                             perLineLeftChars);
+    } else {
+        addChangeToUndo(ChangeReason::Delete,
+                startPos,
+                endPos,
+                deleted,
+                mode);
+    }
     endEditing();
 }
 
@@ -5736,15 +7073,48 @@ void QSynEdit::doInsertText(const CharPos& pos,
         doInsertTextByNormalMode(pos,text);
         break;
     case SelectionMode::Column:{
-        CharPos bb=selBegin();
-        CharPos be=selEnd();
-        int lenBefore = mDocument->getLine(be.line).length();
-        doInsertTextByColumnMode(pos, text, startLine,endLine);
-        if (!text.isEmpty()) {
-            int textLen = mDocument->getLine(be.line).length()-lenBefore;
-            bb.ch+=textLen;
-            be.ch+=textLen;
-            setCaretAndSelection(bb,bb,be);
+        CharPos blockBegin=selBegin();
+        CharPos blockEnd=selEnd();
+        QList<int> insertPositions;
+        doInsertTextByColumnMode(pos, text, startLine, endLine,
+                                 mUndoing?nullptr:&insertPositions);
+        if (!text.isEmpty() && !mUndoing) {
+            // a column cursor after the pasted text only exists if every
+            // pasted line has the same display width (design doc 8.5)
+            int pastedWidth = -1;
+            bool equalWidth = true;
+            for (int k = 0; k <= endLine-startLine; k++) {
+                const QString &s = text[std::min(k,(int)text.length()-1)];
+                int w = stringWidth(s,0);
+                if (pastedWidth<0)
+                    pastedWidth = w;
+                else if (w!=pastedWidth) {
+                    equalWidth = false;
+                    break;
+                }
+            }
+            auto endCharOf = [&](int line) {
+                int idx = line-startLine;
+                const QString &s = text[std::min(idx,(int)text.length()-1)];
+                return insertPositions[idx] + (int)s.length();
+            };
+            if (equalWidth) {
+                // keep the column mode: the column cursor sits right
+                // after the pasted text
+                CharPos newBegin{endCharOf(blockBegin.line), blockBegin.line};
+                CharPos newEnd{endCharOf(blockEnd.line), blockEnd.line};
+                beginInternalChanges();
+                internalSetCaretPos(newBegin);
+                internalSetSelBegin(newBegin);
+                internalSetSelEnd(newEnd);
+                endInternalChanges();
+            } else {
+                // no aligned column cursor exists; leave column mode with
+                // a normal caret after the pasted text on the caret's line
+                CharPos newCaret{endCharOf(blockBegin.line), blockBegin.line};
+                setActiveSelectionMode(SelectionMode::Normal);
+                setCaretPos(newCaret);
+            }
         }
     }
         break;
@@ -5754,31 +7124,32 @@ void QSynEdit::doInsertText(const CharPos& pos,
 
 void QSynEdit::doInsertTextByNormalMode(CharPos pos, const QStringList& text)
 {
+    pos = documentPositionForFoldCaret(pos);
     Q_ASSERT(validInDoc(pos));
-    QString sLeftSide;
-    QString sRightSide;
+    QString leftSide;
+    QString rightSide;
     QString str;
-    bool bChangeScroll;
+    CharPos newPos;
+    bool changeScroll;
     beginEditing();
-//    int SpaceCount;
-    QString line = mDocument->getLine(pos.line);
-    sLeftSide = line.left(pos.ch);
-    sRightSide = line.mid(pos.ch);
+    QString lineText = mDocument->getLine(pos.line);
+    leftSide = lineText.left(pos.ch);
+    rightSide = lineText.mid(pos.ch);
     int currentLine=pos.line;
-    // step1: insert the first line of Value into current line
+    // step1: insert the first line of text into current line
     if (text.length()>1) {
         if (!mUndoing) {
             QString s = text[0];
-            if (sLeftSide.trimmed().isEmpty() && shouldRecalcIndent(currentLine)) {
+            if (leftSide.trimmed().isEmpty() && shouldRecalcIndent(currentLine)) {
                 s=s.trimmed();
                 addChangeToUndo(ChangeReason::Delete,
                                 {0,pos.line},
                                 {pos.ch,pos.line},
-                                QStringList({sLeftSide}),
+                                QStringList({leftSide}),
                                 SelectionMode::Normal
                                 );
-                sLeftSide = genSpaces(calcIndentSpaces(currentLine,s,true));
-                pos.ch = sLeftSide.length();
+                leftSide = genSpaces(calcIndentSpaces(currentLine,s,true));
+                pos.ch = leftSide.length();
                 addChangeToUndo(ChangeReason::Insert,
                                 {0,pos.line},
                                 {pos.ch,pos.line},
@@ -5786,49 +7157,61 @@ void QSynEdit::doInsertTextByNormalMode(CharPos pos, const QStringList& text)
                                 SelectionMode::Normal
                                 );
             }
-            str = sLeftSide + s;
+            str = leftSide + s;
         } else
-            str = sLeftSide + text[0];
-        if (sLeftSide.trimmed().isEmpty()) {
-            properInsertLines(currentLine, text.length()-1, false);
+            str = leftSide + text[0];
+        if (leftSide.trimmed().isEmpty()) {
+            mDocument->insertLinesDeferred(currentLine, text.length()-1);
         } else {
-            properInsertLines(currentLine+1, text.length()-1, false);
+            mDocument->insertLinesDeferred(currentLine+1, text.length()-1);
         }
         properSetLine(currentLine, str, false);
-        // step2: insert remaining lines of Value
+        // step2: insert remaining lines of text
         for (int i=1;i<text.length();i++) {
             currentLine=pos.line+i;
             if (text[i].isEmpty()) {
                 if (i==text.length()-1) {
-                    str = sRightSide;
+                    str = rightSide;
                 } else {
                     str = "";
                 }
             } else {
                 str = text[i];
                 if (i==text.length()-1)
-                    str += sRightSide;
+                    str += rightSide;
             }
-            if (!mUndoing && mSyntaxer->language()==ProgrammingLanguage::CPP
-                    && shouldRecalcIndent(currentLine)) {
-                int indentSpaces = calcIndentSpaces(currentLine,str,true);
-                str = genSpaces(indentSpaces)+trimLeft(str);
+            bool recalcIndent = !mUndoing
+                    && mSyntaxer->language()==ProgrammingLanguage::CPP
+                    && shouldRecalcIndent(currentLine);
+            QString indent;
+            if (recalcIndent) {
+                indent = genSpaces(calcIndentSpaces(currentLine,str,true));
+                if (i==text.length()-1)
+                    str = indent+trimLeft(text[i])+rightSide;
+                else
+                    str = indent+trimLeft(str);
+            }
+            if (i==text.length()-1) {
+                int insertedLength = recalcIndent
+                        ? indent.length() + trimLeft(text[i]).length()
+                        : text[i].length();
+                newPos = CharPos{insertedLength, currentLine};
             }
             properSetLine(currentLine, str, i==text.length()-1);
         }
     } else {
         if (!mUndoing) {
             QString s = text[0];
-            if (sLeftSide.trimmed().isEmpty() && shouldRecalcIndent(currentLine)) {
+            if (leftSide.trimmed().isEmpty() && shouldRecalcIndent(currentLine)) {
                 s=s.trimmed();
                 addChangeToUndo(ChangeReason::Delete,
                                 {0,pos.line},
                                 {pos.ch,pos.line},
-                                QStringList({sLeftSide}),
+                                QStringList({leftSide}),
                                 SelectionMode::Normal
                                 );
-                sLeftSide = genSpaces(calcIndentSpaces(currentLine,s,true));
-                pos.ch = sLeftSide.length();
+                leftSide = genSpaces(calcIndentSpaces(currentLine,s,true));
+                pos.ch = leftSide.length();
                 addChangeToUndo(ChangeReason::Insert,
                                 {0,pos.line},
                                 {pos.ch,pos.line},
@@ -5836,35 +7219,37 @@ void QSynEdit::doInsertTextByNormalMode(CharPos pos, const QStringList& text)
                                 SelectionMode::Normal
                                 );
             }
-            str = sLeftSide + s + sRightSide;
+            str = leftSide + s + rightSide;
         } else
-            str = sLeftSide + text[0] + sRightSide;
+            str = leftSide + text[0] + rightSide;
         properSetLine(currentLine, str, true);
     }
 
-    bChangeScroll = !mOptions.testFlag(EditorOption::ScrollPastEol);
+    changeScroll = !mOptions.testFlag(EditorOption::ScrollPastEol);
     mOptions.setFlag(EditorOption::ScrollPastEol);
     auto action = finally([&,this]{
-        if (bChangeScroll)
+        if (changeScroll)
             mOptions.setFlag(EditorOption::ScrollPastEol,false);
     });
-    CharPos newPos=CharPos{(int)str.length() - (int)sRightSide.length(),currentLine};
+    if (text.length()==1)
+        newPos = CharPos{(int)str.length() - (int)rightSide.length(),currentLine};
     //onLinesPutted(startLine-1,result+1);
     addChangeToUndo(ChangeReason::Insert,
             pos,newPos,
             QStringList(),SelectionMode::Normal);
-    setCaretXY(newPos);
+    setCaretPos(newPos);
     endEditing();
 }
 
-void QSynEdit::doInsertTextByColumnMode(const CharPos& pos, const QStringList& text, int startLine, int endLine)
+void QSynEdit::doInsertTextByColumnMode(const CharPos& pos, const QStringList& text, int startLine, int endLine,
+                                        QList<int> *insertPositions)
 {
     QString str;
     QString tempString;
     int line;
-    int len;
     CharPos  lineBreakPos;
-    int startGlyph = mDocument->charToGlyphIndex(pos.line,pos.ch);
+    // pixel x of the insertion column, consistent with doDeleteText's column branch
+    int startX = charToGlyphLeft(pos.line,pos.ch);
     line = startLine;
     if (!mUndoing) {
         beginEditing();
@@ -5873,8 +7258,9 @@ void QSynEdit::doInsertTextByColumnMode(const CharPos& pos, const QStringList& t
     while(line<=endLine) {
         str = text[i];
         int insertPos = 0;
+        int insertedLen = 0;
         if (line > mDocument->count()) {
-            tempString = QString(startGlyph,' ') + str;
+            tempString = QString(startX/mCharWidth,' ') + str;
             properInsertLine(mDocument->count(), tempString, line==endLine);
             if (!mUndoing) {
                 lineBreakPos.line = line - 1;
@@ -5886,21 +7272,34 @@ void QSynEdit::doInsertTextByColumnMode(const CharPos& pos, const QStringList& t
             }
         } else {
             tempString = mDocument->getLine(line);
-            len = mDocument->glyphCount(line);
-            if (len < startGlyph) {
-                insertPos = tempString.length()+1;
-                tempString = tempString + QString(startGlyph - len,' ') + str;
+            int lineWidthInPixels = lineWidth(line);
+            if (lineWidthInPixels < startX) {
+                // pad with spaces up to the insertion column
+                insertPos = tempString.length();
+                if (!str.isEmpty()) {
+                    insertedLen = (startX - lineWidthInPixels)/mCharWidth;
+                    tempString = tempString + QString(insertedLen,' ') + str;
+                    insertedLen += str.length();
+                }
             } else {
-                insertPos = xposToGlyphStartChar(line,startGlyph);
-                tempString.insert(insertPos,str);
+                insertPos = xposToGlyphStartChar(line,startX);
+                if (!str.isEmpty()) {
+                    tempString.insert(insertPos,str);
+                    insertedLen = str.length();
+                }
             }
-            properSetLine(line, tempString, line==endLine);
+            // inserting an empty string must not modify the line
+            // (in particular, it must not pad it with spaces)
+            if (insertedLen>0)
+                properSetLine(line, tempString, line==endLine);
         }
+        if (insertPositions)
+            insertPositions->append(insertPos);
         // Add undo change here from PasteFromClipboard
         if (!mUndoing) {
             addChangeToUndo(ChangeReason::Insert,
                     CharPos{insertPos, line},
-                    CharPos{insertPos+(int)str.length(), line},
+                    CharPos{insertPos+insertedLen, line},
                     QStringList(),
                     SelectionMode::Normal);
         }
@@ -5940,13 +7339,12 @@ void QSynEdit::onPaint(QPainter &)
 
 }
 
-void QSynEdit::onPreparePaintHighlightToken(int , int , const QString &,
-                                           PTokenAttribute , FontStyles &, QColor &, QColor &)
+void QSynEdit::setPaintHighlightTokensPreparer(PaintHighlightTokensPreparer preparer)
 {
-
+    mPaintHighlightTokensPreparer = std::move(preparer);
 }
 
-void QSynEdit::processCommand(EditCommand command, QVariant data,QVariant data2)
+void QSynEdit::processCommand(EditCommand command, QVariant commandData,QVariant extraCommandData)
 {
     hideCaret();
     beginInternalChanges();
@@ -6004,20 +7402,35 @@ void QSynEdit::processCommand(EditCommand command, QVariant data,QVariant data2)
             counter = -counter;
         }
         beginInternalChanges();
-        int gap = (lineToRow(caretY())-1) * mTextHeight - topPos();
+        // keep the caret's window row across the page scroll
+        int caretSegment, caretX;
+        charToSegmentCoord(mCaretLine, mCaretCh, caretSegment, caretX);
+        int caretWindowRow = windowRowOfLineSegment(mCaretLine, caretSegment);
         moveCaretVert(counter, command == EditCommand::SelPageUp || command == EditCommand::SelPageDown);
-        setTopPos((lineToRow(caretY())-1) * mTextHeight - gap);
+        // anchor = the new caret position retreated by its old window row
+        charToSegmentCoord(mCaretLine, mCaretCh, caretSegment, caretX);
+        int l = mCaretLine, s = caretSegment;
+        for (int i = 0; i < caretWindowRow; i++)
+            if (!retreatLineSegment(l, s))
+                break;
+        setTopLineSegment(l, s);
         endInternalChanges();
         break;
     }
     case EditCommand::PageTop:
-    case EditCommand::SelPageTop:
-        moveCaretVert(yposToRow(0)-lineToRow(mCaretY), command == EditCommand::SelPageTop);
+    case EditCommand::SelPageTop: {
+        int segment, x;
+        charToSegmentCoord(mCaretLine, mCaretCh, segment, x);
+        moveCaretVert(-windowRowOfLineSegment(mCaretLine, segment), command == EditCommand::SelPageTop);
         break;
+    }
     case EditCommand::PageBottom:
-    case EditCommand::SelPageBottom:
-        moveCaretVert(yposToRow(0) + mLinesInWindow-1-lineToRow(mCaretY), command == EditCommand::SelPageBottom);
+    case EditCommand::SelPageBottom: {
+        int segment, x;
+        charToSegmentCoord(mCaretLine, mCaretCh, segment, x);
+        moveCaretVert(mLinesInWindow-1-windowRowOfLineSegment(mCaretLine, segment), command == EditCommand::SelPageBottom);
         break;
+    }
     case EditCommand::FileStart:
     case EditCommand::SelFileStart:
         doGotoEditorStart(command == EditCommand::SelFileStart);
@@ -6037,22 +7450,22 @@ void QSynEdit::processCommand(EditCommand command, QVariant data,QVariant data2)
     // goto special line / column position
     case EditCommand::GotoXY:
     case EditCommand::SelGotoXY:
-        if (data.isValid())
-            moveCaretAndSelection(caretXY(), data.value<CharPos>(), command == EditCommand::SelGotoXY);
+        if (commandData.isValid())
+            moveCaretAndSelection(caretPos(), commandData.value<CharPos>(), command == EditCommand::SelGotoXY);
         break;
     // word selection
     case EditCommand::PrevWordBegin:
     case EditCommand::SelPrevWordBegin:
     {
-        CharPos CaretNew = prevWordBegin(caretXY());
-        moveCaretAndSelection(caretXY(), CaretNew, command == EditCommand::SelPrevWordBegin);
+        CharPos newCaret = prevWordBegin(caretPos());
+        moveCaretAndSelection(caretPos(), newCaret, command == EditCommand::SelPrevWordBegin);
         break;
     }
     case EditCommand::nextWordBegin:
     case EditCommand::SelNextWordBegin:
     {
-        CharPos CaretNew = nextWordBegin(caretXY());
-        moveCaretAndSelection(caretXY(), CaretNew, command == EditCommand::SelNextWordBegin);
+        CharPos newCaret = nextWordBegin(caretPos());
+        moveCaretAndSelection(caretPos(), newCaret, command == EditCommand::SelNextWordBegin);
         break;
     }
     case EditCommand::SelWord:
@@ -6062,10 +7475,10 @@ void QSynEdit::processCommand(EditCommand command, QVariant data,QVariant data2)
         doSelectAll();
         break;
     case EditCommand::ExpandSelection:
-        doExpandSelection(caretXY());
+        doExpandSelection(caretPos());
         break;
     case EditCommand::ShrinkSelection:
-        doShrinkSelection(caretXY());
+        doShrinkSelection(caretPos());
         break;
     case EditCommand::DeleteLastChar:
         doDeletePrevChar();
@@ -6108,7 +7521,7 @@ void QSynEdit::processCommand(EditCommand command, QVariant data,QVariant data2)
         break;
     case EditCommand::LineBreakAtEnd:
         beginEditing();
-        mCaretX = mDocument->getLine(mCaretY).length();
+        mCaretCh = mDocument->getLine(mCaretLine).length();
         doBreakLine();
         endEditing();
         break;
@@ -6126,13 +7539,13 @@ void QSynEdit::processCommand(EditCommand command, QVariant data,QVariant data2)
         break;
     case EditCommand::ImeStr:
     case EditCommand::Input:
-        if (data.canConvert<QChar>()) {
-            doInputStr(data.toChar());
+        if (commandData.canConvert<QChar>()) {
+            doInputStr(commandData.toChar());
         } else
-            doInputStr(data.toString());
+            doInputStr(commandData.toString());
         break;
     case EditCommand::ReplaceLine:
-        doReplaceLine(data.toInt(), data2.toString());
+        doReplaceLine(commandData.toInt(), extraCommandData.toString());
         break;
     case EditCommand::InsertMode:
         setInsertMode(true);
@@ -6190,9 +7603,9 @@ void QSynEdit::processCommand(EditCommand command, QVariant data,QVariant data2)
         break;
     case EditCommand::MatchBracket:
         {
-        CharPos coord = getMatchingBracket();
-        if (coord.isValid())
-            setCaretXY(coord);
+        CharPos pos = getMatchingBracket();
+        if (pos.isValid())
+            setCaretPos(pos);
         }
         break;
     case EditCommand::TrimTrailingSpaces:
@@ -6224,27 +7637,28 @@ void QSynEdit::setRainbowAttrs(const PTokenAttribute &attr0, const PTokenAttribu
 void QSynEdit::updateMouseCursor(){
     QPoint p = mapFromGlobal(cursor().pos());
     if (p.y() >= clientHeight() || p.x()>= clientWidth()) {
-        setCursor(Qt::ArrowCursor);
+        viewport()->setCursor(Qt::ArrowCursor);
     } else if (p.x() > mGutterWidth) {
         CharPos pos;
         if (pointToCharLine(p,pos)) {
             if (inSelection(pos)) {
-                setCursor(Qt::ArrowCursor);
+                viewport()->setCursor(Qt::ArrowCursor);
                 return;
             }
         }
-        setCursor(Qt::IBeamCursor);
+        viewport()->setCursor(Qt::IBeamCursor);
     } else {
-        setCursor(Qt::PointingHandCursor);
+        viewport()->setCursor(Qt::PointingHandCursor);
     }
 }
 
 bool QSynEdit::isCaretVisible()
 {
-    DisplayCoord caret = displayXY();
-    if (caret.row < yposToRow(0))
-        return false;
-    if (caret.row >= yposToRow(clientHeight()) )
+    VisualPos caret = displayXY();
+    int segment, x;
+    charToSegmentCoord(mCaretLine, mCaretCh, segment, x);
+    int row = windowRowOfLineSegment(mCaretLine, segment);
+    if (row < 0 || row > mLinesInWindow)
         return false;
     if (caret.x < mLeftPos)
         return false;
@@ -6261,7 +7675,7 @@ void QSynEdit::paintEvent(QPaintEvent *event)
     QRect rcClip = event->rect();
     QRect rcCaret;
     bool onlyUpdateCaret = false;
-    if (mDocument->maxLineWidth()>=0) {
+    if (maxLineWidth()>=0) {
         onlyUpdateCaret = (calculateCaretRect() == rcClip);
     }
     if (onlyUpdateCaret) {
@@ -6279,23 +7693,22 @@ void QSynEdit::paintEvent(QPaintEvent *event)
     } else {
         //qDebug()<<"paint event:"<<QDateTime::currentDateTime()<<rcClip;
         QRect rcDraw;
-        int nL1, nL2, nX1, nX2;
+        int firstRow, lastRow, firstX, lastX;
         // Compute the invalid area in lines / columns.
         // columns
-        nX1 = mLeftPos;
+        firstX = mLeftPos;
         if (rcClip.left() > mGutterWidth + 2 )
-            nX1 += (rcClip.left() - mGutterWidth - 2 ) ;
-        nX2 = mLeftPos + (rcClip.right() - mGutterWidth - 2);
+            firstX += (rcClip.left() - mGutterWidth - 2 ) ;
+        lastX = mLeftPos + (rcClip.right() - mGutterWidth - 2);
         // lines
-        nL1 = minMax(yposToRow(0) + rcClip.top() / mTextHeight, yposToRow(0), displayLineCount());
-        nL2 = minMax(yposToRow(0) + (rcClip.bottom() + mTextHeight - 1) / mTextHeight, 1, displayLineCount());
+        firstRow = minMax(yposToRow(0) + rcClip.top() / mTextHeight, yposToRow(0), displayLineCount()-1);
+        lastRow = minMax(yposToRow(0) + (rcClip.bottom() + mTextHeight - 1) / mTextHeight, 0, displayLineCount()-1);
 
-        //qDebug()<<"Paint:"<<nL1<<nL2<<nC1<<nC2;
 
         QPainter cachePainter(mContentImage.get());
         cachePainter.setFont(font());
         QSynEditPainter textPainter(this, &cachePainter,
-                                       nL1,nL2,nX1,nX2);
+                                       firstRow,lastRow,firstX,lastX);
         // First paint paint the text area if it was (partly) invalidated.
         if (rcClip.right() > mGutterWidth ) {
             rcDraw = rcClip;
@@ -6310,7 +7723,6 @@ void QSynEdit::paintEvent(QPaintEvent *event)
             textPainter.paintGutter(rcDraw);
         }
 
-        //PluginsAfterPaint(Canvas, rcClip, nL1, nL2);
         // If there is a custom paint handler call it.
         onPaint(painter);
         QRectF cacheRC;
@@ -6334,15 +7746,18 @@ void QSynEdit::resizeEvent(QResizeEvent *)
                                                             QImage::Format_ARGB32);
     mContentImage->setDevicePixelRatio(dpr);
 
+    // the wrap width depends on the viewport width
+    if (mOptions.testFlag(EditorOption::WordWrap))
+        invalidateAllLineMetrics();
     onSizeOrFontChanged();
 }
 
 void QSynEdit::timerEvent(QTimerEvent *event)
 {
-    if (event->timerId() == m_blinkTimerId) {
+    if (event->timerId() == mBlinkTimerId) {
         if (mPaintLock>0)
             return;
-        m_blinkStatus = 1- m_blinkStatus;
+        mBlinkStatus = 1- mBlinkStatus;
         updateCaret();
     }
 }
@@ -6369,8 +7784,8 @@ bool QSynEdit::event(QEvent *event)
         break;
     }
     case QEvent::FontChange: {
-        if (mDocument)
-            mDocument->setFont(font());
+        mGlyphCalculator.setFont(font());
+        invalidateAllLineMetrics();
         synFontChanged();
         break;
     }
@@ -6395,8 +7810,8 @@ void QSynEdit::keyPressEvent(QKeyEvent *event)
 {
     if (event->key() == Qt::Key_Escape && mActiveSelectionMode != SelectionMode::Normal) {
         setActiveSelectionMode(SelectionMode::Normal);
-        internalSetSelBegin(caretXY());
-        internalSetSelEnd(caretXY());
+        internalSetSelBegin(caretPos());
+        internalSetSelEnd(caretPos());
         event->accept();
     } else {
         EditCommand cmd=TranslateKeyCode(event->key(),event->modifiers());
@@ -6423,13 +7838,29 @@ void QSynEdit::keyPressEvent(QKeyEvent *event)
 
 void QSynEdit::mousePressEvent(QMouseEvent *event)
 {
-    bool bWasSel = false;
-    bool bStartDrag = false;
-    mMouseMoved = false;
+    bool wasSel = false;
+    bool startDrag = false;
     mMouseOrigin = event->pos();
+    mMouseDownTime.start();
     Qt::MouseButton button = event->button();
     int x=event->pos().x();
     int y=event->pos().y();
+    mMouseDownPreviousGlyphWidth = mCharWidth;
+    mMouseDownNextGlyphWidth = mCharWidth;
+    CharPos mouseChar = displayToBufferPos(pixelsToGlyphPos(x, y));
+    if (mouseChar.line >= 0 && mouseChar.line < mDocument->count()
+            && mouseChar.ch >= 0 && mouseChar.ch <= mDocument->getLine(mouseChar.line).length()) {
+        int glyphIndex = mDocument->charToGlyphIndex(mouseChar.line, mouseChar.ch);
+        if (mouseChar.ch < mDocument->getLine(mouseChar.line).length())
+            mMouseDownNextGlyphWidth = glyphWidth(mouseChar.line, glyphIndex);
+        mMouseDownPreviousGlyphWidth = glyphIndex > 0
+                ? glyphWidth(mouseChar.line, glyphIndex - 1) : mMouseDownNextGlyphWidth;
+    }
+
+    if (button == Qt::LeftButton && x < mGutterWidth) {
+        processGutterClick(event);
+        return;
+    }
 
     QAbstractScrollArea::mousePressEvent(event);
 
@@ -6439,36 +7870,44 @@ void QSynEdit::mousePressEvent(QMouseEvent *event)
                   || ! selAvail())) {
             invalidateSelection();
             //mBlockEnd=mBlockBegin;
-            computeCaret();
+            computeCaret(event->pos());
         }else {
             return;
         }
     } else if (button == Qt::LeftButton) {
         if (selAvail()) {
             //remember selection state, as it will be cleared later
-            bWasSel = true;
+            wasSel = true;
             mMouseDownPos = event->pos();
         }
-        computeCaret();
+        CharPos caretBeforeDrag = caretPos();
+        if (x >= mGutterWidth)
+            computeCaret(event->pos());
         mStateFlags.setFlag(StateFlag::WaitForDragging,false);
-        if (bWasSel && mOptions.testFlag(EditorOption::DragDropEditing) && (x >= mGutterWidth + 2)
+        if (wasSel && mOptions.testFlag(EditorOption::DragDropEditing) && (x >= mGutterWidth + 2)
                 && (mActiveSelectionMode == SelectionMode::Normal) && inSelection(displayToBufferPos(pixelsToGlyphPos(x, y))) ) {
-            bStartDrag = true;
+            startDrag = true;
         }
-        if (bStartDrag && !mReadOnly) {
+        if (startDrag && !mReadOnly) {
+            mDragCaretSave = caretBeforeDrag;
+            mDragSelBeginSave = selBegin();
+            mDragSelEndSave = selEnd();
+            internalSetCaretPos(caretBeforeDrag);
             mStateFlags.setFlag(StateFlag::WaitForDragging);
         } else {
-            if (event->modifiers() == Qt::ShiftModifier) {
-                //BlockBegin and BlockEnd are restored to their original position in the
-                //code from above and SetBlockEnd will take care of proper invalidation
-                internalSetSelEnd(caretXY());
-            } else if (mOptions.testFlag(EditorOption::AltSetsColumnMode)) {
-                if (event->modifiers() == Qt::AltModifier && !mReadOnly)
-                    setActiveSelectionMode(SelectionMode::Column);
-                else
+            if (event->modifiers() & Qt::ControlModifier) {
+            } else if (event->modifiers() == Qt::ShiftModifier) {
+            } else {
+                if (mOptions.testFlag(EditorOption::AltSetsColumnMode)) {
+                    if (event->modifiers() == Qt::AltModifier && !mReadOnly)
+                        setActiveSelectionMode(SelectionMode::Column);
+                    else
+                        setActiveSelectionMode(SelectionMode::Normal);
+                } else {
                     setActiveSelectionMode(SelectionMode::Normal);
+                }
                 //Selection mode must be set before calling SetBlockBegin
-                internalSetSelBegin(caretXY());
+                internalSetSelBegin(caretPos());
             }
             computeScroll(false);
         }
@@ -6479,19 +7918,13 @@ void QSynEdit::mouseReleaseEvent(QMouseEvent *event)
 {
     beginInternalChanges();
     QAbstractScrollArea::mouseReleaseEvent(event);
-    int x=event->pos().x();
-    /* int Y=event->pos().y(); */
-
-    if (!mMouseMoved && (x < mGutterWidth )) {
-        processGutterClick(event);
-    }
 
     if (mStateFlags.testFlag(StateFlag::WaitForDragging) &&
             !mStateFlags.testFlag(StateFlag::DblClicked)) {
-        computeCaret();
+        computeCaret(event->pos());
         if (! (event->modifiers() & Qt::ShiftModifier))
-            internalSetSelBegin(caretXY());
-        internalSetSelEnd(caretXY());
+            internalSetSelBegin(caretPos());
+        internalSetSelEnd(caretPos());
         mStateFlags.setFlag(StateFlag::WaitForDragging, false);
     }
     mStateFlags.setFlag(StateFlag::DblClicked,false);
@@ -6500,16 +7933,19 @@ void QSynEdit::mouseReleaseEvent(QMouseEvent *event)
     endInternalChanges();
 }
 
+bool QSynEdit::shouldStartDrag(const QPoint &point) const
+{
+    return (point - mMouseDownPos).manhattanLength() >= QApplication::startDragDistance()
+            && mMouseDownTime.elapsed() >= QApplication::startDragTime();
+}
+
 void QSynEdit::mouseMoveEvent(QMouseEvent *event)
 {
     QAbstractScrollArea::mouseMoveEvent(event);
-    if ( (std::abs(event->pos().y()-mMouseOrigin.y()) > 2)
-            || (std::abs(event->pos().x()-mMouseOrigin.x()) > 2) )
-        mMouseMoved = true;
     Qt::MouseButtons buttons = event->buttons();
     if (mStateFlags.testFlag(StateFlag::WaitForDragging)
             && !mReadOnly) {
-        if ( ( event->pos() - mMouseDownPos).manhattanLength()>=QApplication::startDragDistance()) {
+        if (shouldStartDrag(event->pos())) {
             mStateFlags.setFlag(StateFlag::WaitForDragging,false);
             QDrag *drag = new QDrag(this);
             QMimeData *mimeData = new QMimeData;
@@ -6534,8 +7970,8 @@ void QSynEdit::mouseMoveEvent(QMouseEvent *event)
 void QSynEdit::mouseDoubleClickEvent(QMouseEvent *event)
 {
     QAbstractScrollArea::mouseDoubleClickEvent(event);
-    QPoint ptMouse = event->pos();
-    if (ptMouse.x() >= mGutterWidth) {
+    QPoint mousePos = event->pos();
+    if (mousePos.x() >= mGutterWidth) {
         if (mOptions.testFlag(EditorOption::SelectWordByDblClick))
             selCurrentToken();
         mStateFlags.setFlag(StateFlag::DblClicked);
@@ -6553,7 +7989,7 @@ void QSynEdit::inputMethodEvent(QInputMethodEvent *event)
         if (mActiveSelectionMode==SelectionMode::Column) {
             invalidateLines(selBegin().line,selEnd().line+1);
         } else
-            invalidateLine(mCaretY);
+            invalidateLine(mCaretLine);
     }
     QString s = event->commitString();
     if (!s.isEmpty()) {
@@ -6653,14 +8089,17 @@ QVariant QSynEdit::inputMethodQuery(Qt::InputMethodQuery property) const
 void QSynEdit::dragEnterEvent(QDragEnterEvent *event)
 {
     if (event->mimeData()->hasFormat("text/plain")) {
+        bool internalDrag = event->source() == this;
         event->acceptProposedAction();
         mDragging = true;
-        mDragCaretSave = caretXY();
-        mDragSelBeginSave = selBegin();
-        mDragSelEndSave = selEnd();
-        CharPos coord = displayToBufferPos(pixelsToNearestGlyphPos(event->pos().x(),
+        if (!internalDrag) {
+            mDragCaretSave = caretPos();
+            mDragSelBeginSave = selBegin();
+            mDragSelEndSave = selEnd();
+        }
+        CharPos pos = displayToBufferPos(pixelsToNearestGlyphPos(event->pos().x(),
                                                                         event->pos().y()));
-        internalSetCaretXY(coord);
+        internalSetCaretPos(pos);
         internalSetSelBegin(mDragSelBeginSave);
         internalSetSelEnd(mDragSelEndSave);
         properInsertLine(mDocument->count(),"",true); //add a line to handle drag to the last
@@ -6673,14 +8112,14 @@ void QSynEdit::dropEvent(QDropEvent *event)
 {
     //mScrollTimer->stop();
 
-    CharPos coord = displayToBufferPos(pixelsToNearestGlyphPos(event->pos().x(),
+    CharPos pos = displayToBufferPos(pixelsToNearestGlyphPos(event->pos().x(),
                                                                     event->pos().y()));
     if (
             (event->proposedAction() == Qt::DropAction::CopyAction
-             && coord>mDragSelBeginSave && coord<mDragSelEndSave)
+             && pos>mDragSelBeginSave && pos<mDragSelEndSave)
              ||
              (event->proposedAction() != Qt::DropAction::CopyAction
-             && coord>=mDragSelBeginSave && coord<=mDragSelEndSave)
+             && pos>=mDragSelBeginSave && pos<=mDragSelEndSave)
             ) {
         properDeleteLine(mDocument->count()-1,true);
         ensureLineAlignedWithTop();
@@ -6690,14 +8129,7 @@ void QSynEdit::dropEvent(QDropEvent *event)
         mDropped = true;
         return;
     }
-//    if (coord.line<=0 || coord.line>=mDocument->count()) {
-//        //do nothing if drag out of range
-//        event->acceptProposedAction();
-//        mDropped = true;
-//        return;
-//    }
-    // coord = ensureBufferCoordValid(coord);
-    bool lastLineUsed = (coord.line == mDocument->count()-1);
+    bool lastLineUsed = (pos.line == mDocument->count()-1);
     int topPos = mTopPos;
     int leftPos = mLeftPos;
     QStringList text=splitStrings(event->mimeData()->text());
@@ -6713,18 +8145,18 @@ void QSynEdit::dropEvent(QDropEvent *event)
     } else
         properDeleteLine(mDocument->count()-1, true);
     addLeftTopToUndo();
-    internalSetCaretXY(coord);
+    internalSetCaretPos(pos);
     if (event->proposedAction() == Qt::DropAction::CopyAction) {
         //just copy it
-        doInsertText(coord,text,mActiveSelectionMode,coord.line,coord.line+text.length()-1);
+        doInsertText(pos,text,mActiveSelectionMode,pos.line,pos.line+text.length()-1);
     } else if (event->proposedAction() == Qt::DropAction::MoveAction)  {
-        if (coord < mDragSelBeginSave ) {
+        if (pos < mDragSelBeginSave ) {
             //delete old
             doDeleteText(mDragSelBeginSave,mDragSelEndSave,mActiveSelectionMode);
             //paste to new position
-            doInsertText(coord,text,mActiveSelectionMode,coord.line,coord.line+text.length()-1);
+            doInsertText(pos,text,mActiveSelectionMode,pos.line,pos.line+text.length()-1);
         } else {
-            if (coord.line>mDocument->count()) {
+            if (pos.line>mDocument->count()) {
                 int line=mDocument->count();
                 QString s=mDocument->getLine(line);
                 beginEditing();
@@ -6733,25 +8165,25 @@ void QSynEdit::dropEvent(QDropEvent *event)
                                      CharPos{(int)s.length()+1,line},
                                      CharPos{(int)s.length()+1,line}, QStringList(), SelectionMode::Normal);
                 endEditing();
-                coord.line = line;
-                coord.ch=0;
+                pos.line = line;
+                pos.ch=0;
             } else {
 
             }
             //paste to new position
-            doInsertText(coord,text,mActiveSelectionMode,coord.line,coord.line+text.length()-1);
+            doInsertText(pos,text,mActiveSelectionMode,pos.line,pos.line+text.length()-1);
             //delete old
             doDeleteText(mDragSelBeginSave,mDragSelEndSave,mActiveSelectionMode);
             //set caret to right pos
             if (mDragSelBeginSave.line == mDragSelEndSave.line) {
-                if (coord.line == mDragSelEndSave.line) {
-                    coord.ch -= mDragSelEndSave.ch-mDragSelBeginSave.ch;
+                if (pos.line == mDragSelEndSave.line) {
+                    pos.ch -= mDragSelEndSave.ch-mDragSelBeginSave.ch;
                 }
             } else {
-                if (coord.line == mDragSelEndSave.line) {
-                    coord.ch -= mDragSelEndSave.ch-1;
+                if (pos.line == mDragSelEndSave.line) {
+                    pos.ch -= mDragSelEndSave.ch-1;
                 } else {
-                    coord.line -= mDragSelEndSave.line-mDragSelBeginSave.line;
+                    pos.line -= mDragSelEndSave.line-mDragSelBeginSave.line;
                     topPos -= (mDragSelEndSave.line-mDragSelBeginSave.line) * mTextHeight;
                 }
             }
@@ -6764,7 +8196,7 @@ void QSynEdit::dropEvent(QDropEvent *event)
     topPos = calcLineAlignedTopPos(topPos, false);
     setTopPos(topPos);
     setLeftPos(leftPos);
-    setCaretXY(coord);
+    setCaretPos(pos);
 }
 
 void QSynEdit::dragMoveEvent(QDragMoveEvent *event)
@@ -6778,12 +8210,12 @@ void QSynEdit::dragMoveEvent(QDragMoveEvent *event)
 //    computeScroll(event->pos().x(),
 //                  event->pos().y(),true);
 
-    QPoint iMousePos = QCursor::pos();
-    iMousePos = mapFromGlobal(iMousePos);
-    int x=iMousePos.x();
-    int y=iMousePos.y();
-    CharPos coord = displayToBufferPos(pixelsToNearestGlyphPos(x,y));
-    internalSetCaretXY(coord);
+    QPoint mousePos = QCursor::pos();
+    mousePos = mapFromGlobal(mousePos);
+    int x=mousePos.x();
+    int y=mousePos.y();
+    CharPos pos = displayToBufferPos(pixelsToNearestGlyphPos(x,y));
+    internalSetCaretPos(pos);
     internalSetSelBegin(mDragSelBeginSave);
     internalSetSelEnd(mDragSelEndSave);
     showCaret();
@@ -6793,7 +8225,7 @@ void QSynEdit::dragLeaveEvent(QDragLeaveEvent *)
 {
     mDragging = false;
     properDeleteLine(mDocument->count()-1,true);
-//    setCaretXY(mDragCaretSave);
+//    setCaretPos(mDragCaretSave);
 //    setBlockBegin(mDragSelBeginSave);
 //    setBlockEnd(mDragSelEndSave);
     //    showCaret();
@@ -6809,28 +8241,29 @@ int QSynEdit::maxScrollHeight() const
 
 bool QSynEdit::modified() const
 {
-    return mModified;
+    return mDocument->modified();
 }
 
 void QSynEdit::setModified(bool value, bool skipUndo)
 {
-    if (value) {
+    if (value && mDocument->modified()) {
+        // already modified: keep the old per-view side effects that don't
+        // touch the document flag (timestamp + StatusChange::Modified)
         mLastModifyTime = QDateTime::currentDateTime();
         setStatusChanged(StatusChange::Modified);
     }
-    if (value != mModified) {
-        mModified = value;
+    // the modified flag lives in the shared document; it emits
+    // modifiedChanged, which updates every view's UI
+    mDocument->setModified(value, skipUndo);
+}
 
-        if (!skipUndo) {
-            if (value) {
-                mUndoList->clear();
-                mRedoList->clear();
-            } else {
-                mUndoList->setInitialState();
-            }
-        }
-        setStatusChanged(StatusChange::ModifyChanged);
+void QSynEdit::onDocumentModifiedChanged()
+{
+    if (mDocument->modified()) {
+        mLastModifyTime = QDateTime::currentDateTime();
+        setStatusChanged(StatusChange::Modified);
     }
+    setStatusChanged(StatusChange::ModifyChanged);
 }
 
 int QSynEdit::gutterWidth() const
@@ -6838,11 +8271,11 @@ int QSynEdit::gutterWidth() const
     return mGutterWidth;
 }
 
-void QSynEdit::setGutterWidth(int Value)
+void QSynEdit::setGutterWidth(int value)
 {
-    Value = std::max(Value, 0);
-    if (mGutterWidth != Value) {
-        mGutterWidth = Value;
+    value = std::max(value, 0);
+    if (mGutterWidth != value) {
+        mGutterWidth = value;
         // onSizeOrFontChanged(false);
         invalidate();
     }
@@ -6853,25 +8286,332 @@ void QSynEdit::onBookMarkOptionsChanged()
     invalidateGutter();
 }
 
+namespace {
+// shift a buffer position by a line-level document change, marker-style.
+// Pure line math; character-index clamping is done by the caller afterwards.
+CharPos shiftPosByChange(const CharPos &pos, const DocumentChange &change)
+{
+    switch (change.kind) {
+    case DocumentChangeKind::Insert:
+        if (pos.line >= change.line)
+            return CharPos{pos.ch, pos.line + change.count};
+        break;
+    case DocumentChangeKind::Delete:
+        if (pos.line >= change.line + change.count)
+            return CharPos{pos.ch, pos.line - change.count};
+        if (pos.line >= change.line)
+            // inside the deleted band: land at the deletion point
+            return CharPos{pos.ch, change.line};
+        break;
+    case DocumentChangeKind::Move:
+        // count carries the target line
+        if (pos.line == change.line)
+            return CharPos{pos.ch, change.count};
+        if (change.line < change.count
+                && change.line < pos.line && pos.line <= change.count)
+            return CharPos{pos.ch, pos.line - 1};
+        if (change.count < change.line
+                && change.count <= pos.line && pos.line < change.line)
+            return CharPos{pos.ch, pos.line + 1};
+        break;
+    case DocumentChangeKind::SetLine:
+        break;
+    }
+    return pos;
+}
+}
+
+void QSynEdit::onDocumentContentChanged(const DocumentChangeSet &changes, bool foldStateDirty, int reparseToLine,
+                                        bool fullContentReplacement)
+{
+    // Structural guard: the signal is emitted at the outermost endUpdate,
+    // so the document must be quiescent here (see design doc chapter 6).
+    Q_ASSERT(!mDocument->inUpdate());
+    // Convergence contract: a fold-dirty batch must have reparsed (see
+    // design doc chapter 5)
+    Q_ASSERT(!foldStateDirty || reparseToLine >= 0);
+    // Only idempotent, fact-driven maintenance is allowed in this slot.
+    bool scrollbarChanged = false;
+    int invalidateFrom = -1;
+    // first edited line in post-edit coordinates: the scan start of the
+    // local fold rescan (only used when foldStateDirty is set)
+    int dirtyFrom = INT_MAX;
+    for (int changeIndex = 0; changeIndex < changes.count(); changeIndex++) {
+        const DocumentChange &change = changes[changeIndex];
+        expandCollapsedFoldsForChange(change);
+        int changeFrom = change.line;
+        switch (change.kind) {
+        case DocumentChangeKind::Insert:
+            processCodeBlocksOnLinesInserted(change.line, change.count);
+            // the row index mirrors the document's structure (new lines
+            // get the 1-segment estimate and are visible)
+            mRowIndex.insertLines(change.line, change.count);
+            for (int i = change.line; i < change.line + change.count; ++i) {
+                size_t seq = mDocument->getLineSeq(i);
+                if (!mWrapLayouts.contains(seq))
+                    mWrapMissingSeqs.insert(seq);
+            }
+            mWrapAllComputed = false;
+            if (change.count == 1) {
+                mRowIndex.setSegCount(change.line, wrapSegmentCount(change.line));
+            } else {
+                // layouts computed mid-batch (before the index caught up) are
+                // already cached: restore their exact segment counts without
+                // forcing computation of the rest
+                for (int i = change.line; i < change.line + change.count; i++) {
+                    auto it = mWrapLayouts.constFind(mDocument->getLineSeq(i));
+                    if (it != mWrapLayouts.constEnd())
+                        mRowIndex.setSegCount(i, it->segmentStartChars.count());
+                }
+            }
+            emit linesInserted(change.line, change.count);
+            scrollbarChanged = true;
+            if (invalidateFrom < 0 || change.line < invalidateFrom)
+                invalidateFrom = change.line;
+            break;
+        case DocumentChangeKind::Delete:
+            processFoldsOnLinesDeleted(change.line, change.count);
+            mRowIndex.eraseLines(change.line, change.count);
+            emit linesDeleted(change.line, change.count);
+            scrollbarChanged = true;
+            if (invalidateFrom < 0 || change.line < invalidateFrom)
+                invalidateFrom = change.line;
+            if (mMaxLineWidthSeq != 0
+                    && !mDocument->findLineBySeq(mMaxLineWidthSeq)) {
+                mMaxLineWidthSeq = 0;
+                mMaxLineWidthMaybeStale = true;
+                noteMaxLineWidthDirty();
+            }
+            // seqs of deleted lines die with them; their cached metrics are
+            // unreachable (seqs are never reused) and get purged lazily
+            compactLineMetrics();
+            for (auto it = mWrapMissingSeqs.begin(); it != mWrapMissingSeqs.end();) {
+                if (!mDocument->findLineBySeq(*it))
+                    it = mWrapMissingSeqs.erase(it);
+                else
+                    ++it;
+            }
+            break;
+        case DocumentChangeKind::Move:
+            processFoldsOnLineMoved(change.line, change.count);
+            // Move = erase + insert in the row index; the moved line's
+            // layout survives (its seq is unchanged), so restore its exact
+            // segment count from the cache right away
+            mRowIndex.eraseLines(change.line, 1);
+            mRowIndex.insertLines(change.count, 1);
+            mRowIndex.setSegCount(change.count, wrapSegmentCount(change.count));
+            emit lineMoved(change.line, change.count);
+            scrollbarChanged = true;
+            changeFrom = std::min(change.line, change.count);
+            break;
+        case DocumentChangeKind::SetLine:
+            // repaint of content-changed lines is driven by the deferred
+            // linesReparsed invalidate below
+            for (int i=change.line; i<change.line+change.count; i++) {
+                // the text changed: the cached metrics are stale now
+                size_t seq = mDocument->getLineSeq(i);
+                if (seq == mMaxLineWidthSeq) {
+                    mMaxLineWidthSeq = 0;
+                    mMaxLineWidthMaybeStale = true;
+                    noteMaxLineWidthDirty();
+                }
+                mWrapLayouts.remove(seq);
+                mWrapMissingSeqs.insert(seq);
+                mWrapDirtySeqs.insert(seq, mWrapContentVersion++);
+                mWrapAllComputed = false;
+                if (change.count == 1) {
+                    // ordinary typing gets an exact layout immediately and
+                    // normally needs no background job
+                    mRowIndex.setSegCount(i, wrapSegmentCount(i));
+                } else {
+                    // bulk edits use the same cache-or-1 estimate as a full
+                    // invalidation; queries and the background job refine it
+                    mRowIndex.setSegCount(i, 1);
+                }
+            }
+            // the segment count may have changed (word wrap): the scroll
+            // range and the anchor's pixel offset need a refresh
+            scrollbarChanged = true;
+            break;
+        }
+        // Only the initiating view's implicit anchor follows its content.
+        // An explicit top command in any view starts at its checkpoint:
+        // earlier changes are skipped, later changes move the pending anchor.
+        if (!mAnchorResetPending) {
+            if (mPendingTopLine >= 0 && changeIndex >= mPendingTopChangeIndex)
+                shiftAnchorByChange(change, mPendingTopLine, mPendingTopSegment);
+            else if (mPendingTopLine < 0 && mEditingCount > 0)
+                shiftAnchorByChange(change, mTopLine, mTopSegment);
+        }
+        dirtyFrom = std::min(dirtyFrom, changeFrom);
+    }
+    mAnchorResetPending = false;
+    // rebuild fold ranges from the (shared) syntax states: incremental
+    // shifts above only track line numbers, they don't notice blocks
+    // appearing/disappearing. Every view needs this, not just the one
+    // that initiated the edit. Skip it entirely when the batch proved
+    // no fold-relevant syntax state changed (the common typing case);
+    // otherwise rescan locally from the edited region to the reparse
+    // stabilization line.
+    if (foldStateDirty)
+        partialScanCodeBlocks(dirtyFrom, reparseToLine);
+    else
+        // rescanCodeBlocks() normally repaints the gutter; keep that
+        // behavior for shifted line numbers
+        invalidateGutter();
+    if (mEditingCount == 0) {
+        if (fullContentReplacement) {
+            // There is no old-to-new text mapping for a full replacement.
+            // Keep this view's coordinates and only clamp them to the new
+            // document; do not scroll it to the caret.
+            clampCaretAndSelectionAfterFullReplacement();
+        } else {
+            shiftCaretAndSelectionByChanges(changes);
+        }
+    }
+    // Marker-shifted anchors are resolved after the row index and fold
+    // rescan have settled. Deferred intents wait for the outermost
+    // endInternalChanges, reached through the Document::changed signal.
+    syncFoldVisibility();
+    recalcTopPosFromAnchor();
+    if (scrollbarChanged)
+        updateVScrollbar();
+    // repaint after the fold rescan: invalidateLines() maps lines to rows
+    // through the fold mapping, so it must run on the rescanned state.
+    // Insert/Delete invalidate to the end, which subsumes any deferred
+    // reparse-tail range; a SetLine-only batch repaints just the reparsed
+    // range.
+    if (invalidateFrom >= 0) {
+        //we must invalidate whole editor to properly render contents
+        invalidateLines(invalidateFrom, INT_MAX);
+    } else if (mPendingReparseInvalidateStart >= 0) {
+        invalidateLines(mPendingReparseInvalidateStart, mPendingReparseInvalidateEnd);
+    }
+    mPendingReparseInvalidateStart = -1;
+    mPendingReparseInvalidateEnd = -1;
+    // never leave the sweep stalled: edits mark the state not-ready, so
+    // make sure a job is (re)scheduled — otherwise an aborted/missed job
+    // would leave the layout cache permanently incomplete
+    if (!mWrapAllComputed) {
+        scheduleWrapLayoutJob();
+    } else {
+        if (mMaxLineWidthMaybeStale)
+            recomputeMaxLineWidthAndNotify();
+        finalizeMaxLineWidth();
+    }
+}
+
+void QSynEdit::shiftAnchorByChange(const DocumentChange &change, int &line, int &segment)
+{
+    // Insertions keep the current top line so newly inserted content is
+    // visible immediately. A deletion band containing the anchor clamps it
+    // to the band start
+    switch (change.kind) {
+    case DocumentChangeKind::Insert:
+        break;
+    case DocumentChangeKind::Delete:
+        if (line >= change.line + change.count) {
+            line -= change.count;
+        } else if (line >= change.line) {
+            line = change.line;
+            segment = 0;
+        }
+        break;
+    case DocumentChangeKind::Move:
+        // count carries the target line
+        if (line == change.line)
+            line = change.count;
+        else if (change.line < change.count
+                 && change.line < line && line <= change.count)
+            line--;
+        else if (change.count < change.line
+                 && change.count <= line && line < change.line)
+            line++;
+        break;
+    case DocumentChangeKind::SetLine:
+        // the line count doesn't change, but an edited anchor line may
+        // have fewer wrap segments now (the SetLine branch already
+        // recomputed the line's layout synchronously)
+        if (change.line <= line && line < change.line + change.count)
+            segment = std::min(segment, wrapSegmentCount(line)-1);
+        break;
+    }
+}
+
+void QSynEdit::shiftCaretAndSelectionByChanges(const DocumentChangeSet &changes)
+{
+    CharPos caret = caretPos();
+    CharPos selB = selBegin();
+    CharPos selE = selEnd();
+    bool caretTouched = false, selBTouched = false, selETouched = false;
+    for (const DocumentChange &change : changes) {
+        CharPos newCaret = shiftPosByChange(caret, change);
+        CharPos newSelB = shiftPosByChange(selB, change);
+        CharPos newSelE = shiftPosByChange(selE, change);
+        // a SetLine on the position's line may have shortened it
+        bool onSetLine = change.kind == DocumentChangeKind::SetLine;
+        caretTouched = caretTouched || newCaret != caret
+                || (onSetLine && caret.line == change.line);
+        selBTouched = selBTouched || newSelB != selB
+                || (onSetLine && selB.line == change.line);
+        selETouched = selETouched || newSelE != selE
+                || (onSetLine && selE.line == change.line);
+        caret = newCaret;
+        selB = newSelB;
+        selE = newSelE;
+    }
+    // clamp only touched positions (the document is quiescent here): a
+    // position inside a deleted band may point past the new line end, and a
+    // SetLine may have shortened its line. Untouched positions stay as-is:
+    // a column-mode caret may legitimately sit past the line end.
+    if (caretTouched)
+        caret = ensureCharPosValid(caret);
+    if (selBTouched)
+        selB = ensureCharPosValid(selB);
+    if (selETouched)
+        selE = ensureCharPosValid(selE);
+    if (selE < selB)
+        // shifting is monotone per position, but a Move can invert a
+        // selection spanning the move boundary; keep the invariant
+        std::swap(selB, selE);
+    if (caret != caretPos() || selB != selBegin() || selE != selEnd()) {
+        beginInternalChanges();
+        // ensureVisible=false: another view's edit must not scroll this view
+        internalSetCaretPos(caret, false);
+        internalSetSelBegin(selB);
+        internalSetSelEnd(selE);
+        endInternalChanges();
+    }
+}
+
+void QSynEdit::clampCaretAndSelectionAfterFullReplacement()
+{
+    CharPos caret = ensureCharPosValid(caretPos());
+    CharPos selB = ensureCharPosValid(selBegin());
+    CharPos selE = ensureCharPosValid(selEnd());
+    if (selE < selB)
+        std::swap(selB, selE);
+    if (caret != caretPos() || selB != selBegin() || selE != selEnd()) {
+        beginInternalChanges();
+        internalSetCaretPos(caret, false);
+        internalSetSelBegin(selB);
+        internalSetSelEnd(selE);
+        endInternalChanges();
+    }
+}
+
 void QSynEdit::onLinesChanged()
 {
-    SelectionMode vOldMode;
-
-    if (mActiveSelectionMode == SelectionMode::Column) {
-        CharPos oldBlockStart = selBegin();
-        CharPos oldBlockEnd = selEnd();
-        int xEnd = charToGlyphLeft(mCaretY,mCaretX);
-        oldBlockStart.ch = xposToGlyphStartChar(oldBlockStart.line,xEnd);
-        oldBlockEnd.ch = xposToGlyphStartChar(oldBlockEnd.line,xEnd);
-        internalSetSelBegin(oldBlockStart);
-        internalSetSelEnd(oldBlockEnd);
-    } else {
-        vOldMode = mActiveSelectionMode;
-        mActiveSelectionMode = vOldMode;
-    }
     if (mGutter.showLineNumbers() && (mGutter.autoSize()))
         mGutter.autoSizeDigitCount(mDocument->count());
-    setTopPos(mTopPos);
+    // a batch without content changes never emits contentChanged (e.g. a
+    // putLine whose text is unchanged still reparses); flush any deferred
+    // reparse repaint here, where the fold mapping is consistent
+    if (mPendingReparseInvalidateStart >= 0) {
+        invalidateLines(mPendingReparseInvalidateStart, mPendingReparseInvalidateEnd);
+        mPendingReparseInvalidateStart = -1;
+        mPendingReparseInvalidateEnd = -1;
+    }
     endInternalChanges();
 }
 
@@ -6880,31 +8620,12 @@ void QSynEdit::onLinesChanging()
     beginInternalChanges();
 }
 
-void QSynEdit::onLinesDeleted(int line, int count)
-{
-    if (count<=0)
-        return;
-    if (mSyntaxer->needsLineState()) {
-        reparseLines(line, line + count, true);
-    }
-}
-
-void QSynEdit::onLinesInserted(int line, int count)
-{
-    if (count<=0)
-        return;
-    reparseLines(line, line + count, mSyntaxer->needsLineState());
-}
-
 void QSynEdit::onUndoAdded()
 {
     updateModifiedStatusForUndoRedo();
 
-    // we have to clear the redo information, since adding undo info removes
-    // the necessary context to undo earlier edit actions
-    if (! mUndoList->insideRedo() &&
-            mUndoList->peekItem() && (mUndoList->peekItem()->changeReason()!=ChangeReason::GroupBreak))
-        mRedoList->clear();
+    // the redo stack clearing on new edits is handled by the Document
+    // (it owns the shared stacks)
 
     onChanged();
 }
@@ -6914,12 +8635,12 @@ SelectionMode QSynEdit::activeSelectionMode() const
     return mActiveSelectionMode;
 }
 
-void QSynEdit::setActiveSelectionMode(const SelectionMode &Value)
+void QSynEdit::setActiveSelectionMode(const SelectionMode &value)
 {
-    if (mActiveSelectionMode != Value) {
+    if (mActiveSelectionMode != value) {
         if (selAvail())
             invalidateSelection();
-        mActiveSelectionMode = Value;
+        mActiveSelectionMode = value;
         if (selAvail())
             invalidateSelection();
         setStatusChanged(StatusChange::Selection);
@@ -6963,12 +8684,12 @@ int QSynEdit::selectionEndLine() const
 void QSynEdit::clearSelection()
 {
     setActiveSelectionMode(SelectionMode::Normal);
-    internalSetSelBegin(caretXY());
+    internalSetSelBegin(caretPos());
 }
 
 void QSynEdit::internalSetSelEnd(const CharPos &value)
 {
-    Q_ASSERT(validInDoc(value));
+    Q_ASSERT(validCaretPos(value));
     Q_ASSERT(validGlyphStart(value));
 
     beginInternalChanges();
@@ -7023,13 +8744,14 @@ void QSynEdit::setSelLength(int len)
             y = mDocument->count()-1;
             x = mDocument->getLine(y).length();
         }
-        CharPos iNewEnd{x,y};
-        setCaretAndSelection(iNewEnd, mSelectionBegin, iNewEnd);
+        CharPos newEnd{x,y};
+        setActiveSelectionMode(SelectionMode::Normal);
+        setCaretAndSelection(newEnd, mSelectionBegin, newEnd);
     } else {
         int y = mSelectionBegin.line;
         int ch = mSelectionBegin.ch;
         int x = len;
-        QString line = mDocument->getLine(y);
+        QString lineText = mDocument->getLine(y);
         while (true) {
             if (x<=ch)
                 break;
@@ -7037,8 +8759,8 @@ void QSynEdit::setSelLength(int len)
             y--;
             if (y<0)
                 break;
-            line = mDocument->getLine(y);
-            ch =  line.length();
+            lineText = mDocument->getLine(y);
+            ch =  lineText.length();
         }
         if (y<0) {
             y = 0;
@@ -7046,8 +8768,9 @@ void QSynEdit::setSelLength(int len)
         } else {
             x = ch - x;
         }
-        CharPos iNewStart{x,y};
-        setCaretAndSelection(iNewStart, iNewStart, mSelectionBegin);
+        CharPos newStart{x,y};
+        setActiveSelectionMode(SelectionMode::Normal);
+        setCaretAndSelection(newStart, newStart, mSelectionBegin);
     }
 }
 
@@ -7062,7 +8785,7 @@ void QSynEdit::doReplaceLine(int line, const QString &lineText)
     CharPos pos{0,line};
     addChangeToUndo(ChangeReason::ReplaceLine,pos,pos,QStringList(mDocument->getLine(line)),SelectionMode::Normal);
     properSetLine(line, lineText,true);
-    setCaretXY(ensureCharPosValid(caretXY()));
+    setCaretPos(ensureCharPosValid(caretPos()));
     endEditing();
 }
 
@@ -7078,21 +8801,21 @@ const CharPos &QSynEdit::selBegin() const
 
 void QSynEdit::internalSetSelBegin(const CharPos &value)
 {
-    Q_ASSERT(validInDoc(value));
+    Q_ASSERT(validCaretPos(value));
     Q_ASSERT(validGlyphStart(value));
     beginInternalChanges();
     if (selAvail()) {
-        int nInval1, nInval2;
+        int invalLine1, invalLine2;
         if (mSelectionBegin.line < mSelectionEnd.line) {
-            nInval1 = std::min(value.line, mSelectionBegin.line);
-            nInval2 = std::max(value.line, mSelectionEnd.line);
+            invalLine1 = std::min(value.line, mSelectionBegin.line);
+            invalLine2 = std::max(value.line, mSelectionEnd.line);
         } else {
-            nInval1 = std::min(value.line, mSelectionEnd.line);
-            nInval2 = std::max(value.line, mSelectionBegin.line);
+            invalLine1 = std::min(value.line, mSelectionEnd.line);
+            invalLine2 = std::max(value.line, mSelectionBegin.line);
         };
         mSelectionBegin = value;
         mSelectionEnd = value;
-        invalidateLines(nInval1, nInval2+1);
+        invalidateLines(invalLine1, invalLine2+1);
         setStatusChanged(StatusChange::Selection);
     } else {
         mSelectionBegin = value;
@@ -7108,19 +8831,21 @@ int QSynEdit::leftPos() const
 
 void QSynEdit::setLeftPos(int value)
 {
-    //int MaxVal;
-    //QRect iTextArea;
-    //value = std::min(value,maxScrollWidth());
     value = std::max(value, 0);
     if (value != mLeftPos) {
-        if (mDocument->maxLineWidth()<0)
+        if (maxLineWidth()<0)
             mLeftPos = value;
         setStatusChanged(StatusChange::LeftPos);
-        if (mScrollBars == ScrollStyle::Both ||  mScrollBars == ScrollStyle::OnlyHorizontal)
+        if (mScrollBars == ScrollStyle::Both ||  mScrollBars == ScrollStyle::OnlyHorizontal) {
+            // the scrollbar maximum is a lower-bound estimate while the
+            // line width computation is incomplete: never let it clamp
+            // the new value back down
+            if (value > horizontalScrollBar()->maximum())
+                horizontalScrollBar()->setMaximum(value);
             horizontalScrollBar()->setValue(value);
-        else {
-            if (mDocument->maxLineWidth()>0) {
-                mLeftPos = std::max(mLeftPos, 0);
+        } else {
+            if (maxLineWidth()>0) {
+                mLeftPos = std::max(value, 0);
                 mLeftPos = std::min(mLeftPos, maxScrollWidth());
             }
             invalidate();
@@ -7138,6 +8863,99 @@ int QSynEdit::topPos() const
     return mTopPos;
 }
 
+int QSynEdit::topLine() const
+{
+    return mTopLine;
+}
+
+int QSynEdit::topSegment() const
+{
+    return mTopSegment;
+}
+
+void QSynEdit::setTopLineSegment(int line, int segment)
+{
+    if (mDocument->count() <= 0) {
+        mTopLine = 0;
+        mTopSegment = 0;
+        mPendingTopLine = -1;
+        mPendingTopChangeIndex = 0;
+        setTopPos(0);
+        return;
+    }
+    line = minMax(line, 0, mDocument->count()-1);
+    segment = minMax(segment, 0, wrapSegmentCount(line)-1);
+    if (mDocument->inUpdate()) {
+        // Keep the command ordered with respect to document edits. The
+        // checkpoint also prevents the next edit from coalescing across it.
+        mPendingTopLine = line;
+        mPendingTopSegment = segment;
+        mPendingTopChangeIndex = mDocument->createChangeCheckpoint();
+        return;
+    }
+    // a folded-away line has no display position: snap to the fold start
+    // (the nearest visible line above; line 0 is never hidden)
+    if (line < mRowIndex.count() && mRowIndex.isHidden(line)) {
+        int prev = mRowIndex.prevVisibleLine(line);
+        line = std::max(prev, 0);
+    }
+    mTopLine = line;
+    mTopSegment = segment;
+    // setTopPos clamps, re-derives the (same) anchor, syncs the scrollbar
+    // and repaints. Under the estimate mapping the pixel value converges
+    // around the fixed anchor as background refinement lands
+    setTopPos(lineSegmentToRow(mTopLine, mTopSegment) * mTextHeight);
+}
+
+void QSynEdit::applyPendingTopAnchor()
+{
+    if (mPendingTopLine < 0)
+        return;
+    int line = mPendingTopLine;
+    int segment = mPendingTopSegment;
+    mPendingTopLine = -1;
+    mPendingTopSegment = 0;
+    mPendingTopChangeIndex = 0;
+    if (mDocument->count() <= 0) {
+        mTopLine = 0;
+        mTopSegment = 0;
+        return;
+    }
+    line = minMax(line, 0, mDocument->count()-1);
+    // the tree is current here (unlike the mid-batch call): fold-aware
+    // snapping sees the settled hidden states
+    if (line < mRowIndex.count() && mRowIndex.isHidden(line)) {
+        int prev = mRowIndex.prevVisibleLine(line);
+        line = std::max(prev, 0);
+    }
+    segment = minMax(segment, 0, wrapSegmentCount(line)-1);
+    mTopLine = line;
+    mTopSegment = segment;
+}
+
+void QSynEdit::flushDeferredViewState()
+{
+    if (mPendingTopLine < 0
+            && !mStateFlags.testFlag(StateFlag::EnsureCaretVisible)
+            && !mStateFlags.testFlag(StateFlag::EnsureCaretVisibleForceMiddle))
+        return;
+    Q_ASSERT(!mDocument->inUpdate());
+    int oldTopPos = mTopPos;
+    applyPendingTopAnchor();
+    if (mStateFlags.testFlag(StateFlag::EnsureCaretVisible)) {
+        mStateFlags.setFlag(StateFlag::EnsureCaretVisible, false);
+        ensureCaretVisible(false);
+    } else if (mStateFlags.testFlag(StateFlag::EnsureCaretVisibleForceMiddle)) {
+        mStateFlags.setFlag(StateFlag::EnsureCaretVisibleForceMiddle, false);
+        ensureCaretVisible(true);
+    }
+    recalcTopPosFromAnchor();
+    if (mTopPos != oldTopPos) {
+        updateVScrollbar();
+        invalidate();
+    }
+}
+
 void QSynEdit::setTopPos(int value)
 {
     value = std::min(value,maxScrollHeight());
@@ -7145,11 +8963,20 @@ void QSynEdit::setTopPos(int value)
     if (value != mTopPos) {
         setStatusChanged(StatusChange::TopPos);
         mTopPos = value;
+        deriveAnchorFromTopPos();
         if (mScrollBars == ScrollStyle::Both ||  mScrollBars == ScrollStyle::OnlyVertical) {
-            verticalScrollBar()->setValue(value);
-        } else {
-            invalidate();
+            // the scrollbar maximum is a lower-bound estimate while the
+            // background layout is incomplete: never let it clamp the new
+            // value back down (the exact maximum is fixed once the
+            // computation finishes)
+            QScrollBar *scrollBar = verticalScrollBar();
+            // programmatic sync: onVScrolled serves user scrolls only
+            const QSignalBlocker blocker(scrollBar);
+            if (value > scrollBar->maximum())
+                scrollBar->setMaximum(value);
+            scrollBar->setValue(value);
         }
+        invalidate();
     }
 }
 
@@ -7158,17 +8985,17 @@ void QSynEdit::onGutterChanged()
     beginInternalChanges();
     if (mGutter.showLineNumbers() && mGutter.autoSize())
         mGutter.autoSizeDigitCount(mDocument->count());
-    int nW;
+    int newGutterWidth;
     if (mGutter.useFontStyle()) {
         QFontMetrics fm=QFontMetrics(mGutter.font());
-        nW = mGutter.realGutterWidth(fm.averageCharWidth());
+        newGutterWidth = mGutter.realGutterWidth(fm.averageCharWidth());
     } else {
-        nW = mGutter.realGutterWidth(mCharWidth);
+        newGutterWidth = mGutter.realGutterWidth(mCharWidth);
     }
-    if (nW == mGutterWidth)
+    if (newGutterWidth == mGutterWidth)
         invalidateGutter();
     else
-        setGutterWidth(nW);
+        setGutterWidth(newGutterWidth);
     endInternalChanges();
 }
 

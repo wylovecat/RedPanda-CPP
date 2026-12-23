@@ -15,7 +15,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "project.h"
-#include "editor.h"
+#include "editor/editor.h"
 #include "editormanager.h"
 #include "qt_utils/utils.h"
 #include "utils.h"
@@ -62,7 +62,9 @@ Project::Project(const QString &filename, const QString &name,
     mParser->setOnGetFileStream(
                 std::bind(
                     &EditorManager::getContentFromOpenedEditor,mEditorManager,
-                    std::placeholders::_1, std::placeholders::_2));
+                    std::placeholders::_1, std::placeholders::_2, std::placeholders::_3),
+                std::bind(&EditorManager::getVersionOfOpenedEditor,
+                          mEditorManager, std::placeholders::_1));
     mFileSystemWatcher->addPath(directory());
 }
 
@@ -78,7 +80,6 @@ std::shared_ptr<Project> Project::load(const QString &filename, EditorManager *e
                                                                parent);
     project->open();
     project->mModified = false;
-    resetCppParser(project->mParser, project->mOptions.compilerSet);
     return project;
 }
 
@@ -102,7 +103,6 @@ std::shared_ptr<Project> Project::create(
     project->mParser->setEnabled(false);
     if (!project->assignTemplate(pTemplate,useCpp))
         return std::shared_ptr<Project>();
-    resetCppParser(project->mParser, project->mOptions.compilerSet);
 
     project->mModified = true;
     ini.SaveFile(project->mFilename.toLocal8Bit());
@@ -116,7 +116,6 @@ Project::~Project()
     foreach (const PProjectUnit& unit, mUnits) {
         Editor * editor = unitEditor(unit);
         if (editor) {
-            editor->setInProject(false,false);
             if (fileExists(directory()))
                 mEditorManager->forceCloseEditor(editor);
         }
@@ -398,7 +397,7 @@ Editor* Project::openUnit(PProjectUnit& unit, bool forceOpen) {
         if (encoding==ENCODING_PROJECT)
             encoding=options().encoding;
 
-        editor = mEditorManager->newEditor(unit->fileName(), encoding, FileType::None, QString(), true, false);
+        editor = mEditorManager->newEditor(unit->fileName(), encoding, FileType::None, QString(), false);
         loadUnitLayout(editor);
         mEditorManager->activeEditor(editor,true);
         return editor;
@@ -423,12 +422,13 @@ Editor *Project::openUnit(PProjectUnit &unit, const PProjectEditorLayout &layout
         encoding = unit->encoding();
         if (encoding==ENCODING_PROJECT)
             encoding=options().encoding;
-        editor = mEditorManager->newEditor(unit->fileName(), encoding, FileType::None, QString(), true, false);
+        editor = mEditorManager->newEditor(unit->fileName(), encoding, FileType::None, QString(), false);
         if (editor) {
-            //editor->setInProject(true);
-            editor->setCaretY(layout->caretY);
-            editor->setCaretX(layout->caretX);
-            editor->setTopPos(layout->top);
+            editor->setCaretLine(layout->caretY);
+            editor->setCaretCh(layout->caretX);
+            if (layout->wordWrap >= 0)
+                editor->setWordWrap(layout->wordWrap != 0);
+            editor->setTopLineSegment(layout->topLine, layout->topSegment);
             editor->setLeftPos(layout->left);
             mEditorManager->activeEditor(editor,true);
             return editor;
@@ -529,7 +529,6 @@ bool Project::internalRemoveUnit(PProjectUnit& unit, bool doClose , bool removeF
     if (doClose) {
         Editor* editor = unitEditor(unit);
         if (editor) {
-            editor->setInProject(false,false);
             mEditorManager->closeEditor(editor);
         }
     }
@@ -598,17 +597,13 @@ bool Project::removeFolder(PProjectModelNode node)
     return true;
 }
 
-void Project::resetParserProjectFiles()
+void Project::reconfigureParser()
 {
-    mParser->clearProjectFiles();
-    mParser->clearProjectIncludePaths();
+    ::reconfigureCppParser(mParser, mOptions.includeDirs, mOptions.compilerSet);
     foreach (const PProjectUnit& unit, mUnits) {
         if (isCFile(unit->fileName())
                 || isHFile(unit->fileName()))
-            mParser->addProjectFile(unit->fileName(),true);
-    }
-    foreach (const QString& s, mOptions.includeDirs) {
-        mParser->addProjectIncludePath(s);
+            mParser->addProjectFile(unit->fileName());
     }
 }
 
@@ -653,15 +648,17 @@ void Project::saveLayout()
         if (editor) {
             QJsonObject jsonLayout;
             jsonLayout["filename"]=unit->fileName();
-            jsonLayout["caretX"]=editor->caretX();
-            jsonLayout["caretY"]=editor->caretY();
-            jsonLayout["top"]=editor->topPos();
+            jsonLayout["caretX"]=editor->caretCh();
+            jsonLayout["caretY"]=editor->caretLine();
+            jsonLayout["topLine"]=editor->topLine();
+            jsonLayout["topSegment"]=editor->topSegment();
+            jsonLayout["wordWrap"]=editor->wordWrap();
             jsonLayout["left"]=editor->leftPos();
             jsonLayout["isOpen"]=true;
             jsonLayout["focused"]=(editor==e);
-            int order=editorOrderSet.value(editor->filename(),-1);
-            if (order>=0) {
-                jsonLayout["order"]=order;
+            int editorOrder=editorOrderSet.value(editor->filename(),-1);
+            if (editorOrder>=0) {
+                jsonLayout["order"]=editorOrder;
             }
             jsonLayouts.append(jsonLayout);
         } else {
@@ -671,7 +668,10 @@ void Project::saveLayout()
                 jsonLayout["filename"]=unit->fileName();
                 jsonLayout["caretX"]=oldLayout->caretX;
                 jsonLayout["caretY"]=oldLayout->caretY;
-                jsonLayout["top"]=oldLayout->top;
+                jsonLayout["topLine"]=oldLayout->topLine;
+                jsonLayout["topSegment"]=oldLayout->topSegment;
+                if (oldLayout->wordWrap >= 0)
+                    jsonLayout["wordWrap"]= (oldLayout->wordWrap != 0);
                 jsonLayout["left"]=oldLayout->left;
                 jsonLayout["isOpen"]=false;
                 jsonLayout["focused"]=false;
@@ -696,20 +696,20 @@ void Project::renameUnit(PProjectUnit& unit, const QString &newFileName)
     if (newFileName.compare(unit->fileName(),PATH_SENSITIVITY)==0)
         return;
 
-    if (mParser) {
-        mParser->removeProjectFile(unit->fileName());
-        mParser->addProjectFile(newFileName,true);
-    }
-
     if (mParser)
         mParser->invalidateFile(unit->fileName());
+
+    if (mParser) {
+        mParser->removeProjectFile(unit->fileName());
+        mParser->addProjectFile(newFileName);
+    }
     Editor *editor=unitEditor(unit);
     copyFile(unit->fileName(),newFileName,true);
     if (editor) {
         editor->rename(newFileName);
     }
     if (mParser)
-        CppParser::parseFileNonBlocking(mParser,newFileName,true, editor->contextFile());
+        CppParser::parseFileNonBlocking(mParser,newFileName, editor->contextFile());
 
     internalRemoveUnit(unit,false,true);
 
@@ -822,11 +822,11 @@ void Project::associateEditorToUnit(Editor *editor, PProjectUnit unit)
 {
     if (!unit) {
         if (editor)
-            editor->setInProject(false);
+            editor->refreshProjectMembership();
         return;
     }
     if (editor) {
-        editor->setInProject(true);
+        editor->refreshProjectMembership();
         if (unit->encoding()==ENCODING_PROJECT) {
             if (editor->editorEncoding()!=mOptions.encoding)
                 unit->setEncoding(editor->editorEncoding());
@@ -961,15 +961,15 @@ bool Project::assignTemplate(const std::shared_ptr<ProjectTemplate> aTemplate, b
             PTemplateUnit templateUnit = aTemplate->unit(i);
             if (!templateUnit)
                 continue;
-            if (!templateUnit->Source.isEmpty()) {
-                QString target = templateUnit->Source;
+            if (!templateUnit->source.isEmpty()) {
+                QString target = templateUnit->source;
                 PProjectUnit unit;
-                if (!templateUnit->Target.isEmpty())
-                    target = templateUnit->Target;
+                if (!templateUnit->target.isEmpty())
+                    target = templateUnit->target;
                 unit = newUnit(mRootNode, target);
                 if (templateUnit->overwrite || !fileExists(unit->fileName()) ) {
                         QFile::copy(
-                                    cleanPath(dir.absoluteFilePath(templateUnit->Source)),
+                                    cleanPath(dir.absoluteFilePath(templateUnit->source)),
                                     includeTrailingPathDelimiter(this->directory())+target);
                 }
 
@@ -981,7 +981,6 @@ bool Project::assignTemplate(const std::shared_ptr<ProjectTemplate> aTemplate, b
                                 unit->encoding()==ENCODING_PROJECT?options().encoding:unit->encoding(),
                                 FileType::None,
                                 QString(),
-                                true,
                                 false);
                     lastNewEditor = editor;
                 }
@@ -989,18 +988,17 @@ bool Project::assignTemplate(const std::shared_ptr<ProjectTemplate> aTemplate, b
                 QString s;
                 PProjectUnit unit;
                 if (mOptions.isCpp) {
-                    s = templateUnit->CppText;
-                    unit = newUnit(mRootNode, templateUnit->CppName);
+                    s = templateUnit->cppText;
+                    unit = newUnit(mRootNode, templateUnit->cppName);
                 } else {
-                    s = templateUnit->CText;
-                    unit = newUnit(mRootNode,templateUnit->CName);
+                    s = templateUnit->cText;
+                    unit = newUnit(mRootNode,templateUnit->cName);
                 }
                 Editor * editor = mEditorManager->newEditor(
                             unit->fileName(),
                             unit->encoding()==ENCODING_PROJECT?options().encoding:unit->encoding(),
                             FileType::None,
                             QString(),
-                            true,
                             true);
 
                 if (templateUnit->overwrite || !fileExists(unit->fileName()) ) {
@@ -1098,7 +1096,6 @@ bool Project::saveAsTemplate(const QString &templateFolder,
         ini->SetValue("Project","Encoding",mOptions.encoding);
     if (mOptions.modelType!=ProjectModelType::FileSystem)
         ini->SetLongValue("Project", "ModelType", (int)mOptions.modelType);
-    ini->SetLongValue("Project","ClassBrowserType", (int)mOptions.classBrowserType);
 
     int i=0;
     foreach (const PProjectUnit &unit, mUnits) {
@@ -1206,7 +1203,6 @@ void Project::saveOptions()
     ini.SetValue("Project","ExecEncoding", mOptions.execEncoding);
     ini.SetValue("Project","Encoding",mOptions.encoding);
     ini.SetLongValue("Project","ModelType", (int)mOptions.modelType);
-    ini.SetLongValue("Project","ClassBrowserType", (int)mOptions.classBrowserType);
     ini.SetBoolValue("Project","AllowParallelBuilding",mOptions.allowParallelBuilding);
     ini.SetLongValue("Project","ParellelBuildingJobs",mOptions.parellelBuildingJobs);
 
@@ -1940,7 +1936,10 @@ QHash<QString, PProjectEditorLayout> Project::loadLayout()
         if (mUnits.contains(unitFilename)) {
             PProjectEditorLayout editorLayout = std::make_shared<ProjectEditorLayout>();
             editorLayout->filename=unitFilename;
-            editorLayout->top=jsonLayout["top"].toInt();
+            editorLayout->topLine=jsonLayout["topLine"].toInt();
+            editorLayout->topSegment=jsonLayout["topSegment"].toInt();
+            editorLayout->wordWrap=jsonLayout.contains("wordWrap")
+                    ? (int)jsonLayout["wordWrap"].toBool() : -1;
             editorLayout->left=jsonLayout["left"].toInt();
             editorLayout->caretX=jsonLayout["caretX"].toInt();
             editorLayout->caretY=jsonLayout["caretY"].toInt();
@@ -2006,7 +2005,6 @@ void Project::loadOptions(SimpleIni& ini)
         mOptions.supportXPThemes = ini.GetBoolValue("Project", "SupportXPThemes", false);
         mOptions.compilerSet = ini.GetLongValue("Project", "CompilerSet", pSettings->compilerSets().defaultIndex());
         mOptions.modelType = (ProjectModelType)ini.GetLongValue("Project", "ModelType", (int)ProjectModelType::Custom);
-        mOptions.classBrowserType = (ProjectClassBrowserType)ini.GetLongValue("Project", "ClassBrowserType", (int)ProjectClassBrowserType::CurrentFile);
 
         if (mOptions.compilerSet >= (int)pSettings->compilerSets().size()
                 || mOptions.compilerSet < 0) { // TODO: change from indices to names
@@ -2132,9 +2130,11 @@ void Project::loadUnitLayout(Editor *e)
 
     PProjectEditorLayout layout = layouts.value(e->filename(),PProjectEditorLayout());
     if (layout) {
-        e->setCaretY(layout->caretY);
-        e->setCaretX(layout->caretX);
-        e->setTopPos(layout->top);
+        e->setCaretLine(layout->caretY);
+        e->setCaretCh(layout->caretX);
+        if (layout->wordWrap >= 0)
+            e->setWordWrap(layout->wordWrap != 0);
+        e->setTopLineSegment(layout->topLine, layout->topSegment);
         e->setLeftPos(layout->left);
     }
 }
@@ -2704,9 +2704,9 @@ bool ProjectModel::setData(const QModelIndex &index, const QVariant &value, int 
                         mProject->editorList()->closeEditor(e);
 
                     // Remove it from the current project...
-                    PProjectUnit unit = mProject->findUnit(newName);
-                    if (unit) {
-                        mProject->removeUnit(unit,false);
+                    PProjectUnit targetUnit = mProject->findUnit(newName);
+                    if (targetUnit) {
+                        mProject->removeUnit(targetUnit,false);
                     }
 
                     // All references to the file are removed. Delete the file from disk

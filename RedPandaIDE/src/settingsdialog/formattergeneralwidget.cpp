@@ -315,11 +315,9 @@ PFormatterStyleItem FormatterStyleModel::getStyle(int index)
     return mStyles[index];
 }
 
-FormatterStyleItem::FormatterStyleItem(const QString &name, const QString &description, FormatterBraceStyle style)
+FormatterStyleItem::FormatterStyleItem(const QString &newName, const QString &newDescription, FormatterBraceStyle newStyle)
+    : name{newName}, description{newDescription}, style{newStyle}
 {
-    this->name = name;
-    this->description = description;
-    this->style = style;
 }
 
 void FormatterGeneralWidget::on_chkBreakMaxCodeLength_stateChanged(int)
@@ -332,7 +330,7 @@ void FormatterGeneralWidget::updateDemo()
 {
     const QString &astyle = pSettings->environment().AStylePath();
     if (!fileExists(astyle)) {
-        ui->editDemo->setContent(Editor::tr("Can't find astyle in \"%1\".").arg(astyle));
+        ui->editDemo->loadContent(Editor::tr("Can't find astyle in \"%1\".").arg(astyle));
         return;
     }
     QFile file(":/codes/formatdemo.cpp");
@@ -355,7 +353,7 @@ void FormatterGeneralWidget::updateDemo()
 #endif
     }
     display += newContent;
-    ui->editDemo->setContent(display);
+    ui->editDemo->loadContent(display);
 }
 
 void FormatterGeneralWidget::updateCodeFormatter(CodeFormatterSettings &format)

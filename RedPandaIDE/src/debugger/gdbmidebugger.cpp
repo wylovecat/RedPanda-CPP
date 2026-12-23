@@ -20,11 +20,53 @@
 #include "../utils.h"
 #include "../systemconsts.h"
 #include "../settings.h"
+#include <qt_utils/utils.h>
 
 #include <QFileInfo>
 
 
 const QRegularExpression GDBMIDebuggerClient::REGdbSourceLine("^(\\d)+\\s+in\\s+(.+)$");
+static TextDecoder Utf8Decoder=TextDecoder::decoderForUtf8();
+
+QString fromUtf8OrLocal8Bit(const QByteArray& bytes) {
+    QByteArray stringValue;
+    const char *p=bytes.data();
+    while (*p!=0) {
+        if (*p=='\\' && *(p+1)!=0) {
+            p++;
+            switch (*p) {
+            case '0':
+            case '1':
+            case '2':
+            case '3':
+            case '4':
+            case '5':
+            case '6':
+            case '7':
+            {
+                int i=0;
+                for (i=0;i<3;i++) {
+                    if (*(p+i)<'0' || *(p+i)>'7')
+                        break;
+                }
+                QByteArray numStr(p,i);
+                bool ok;
+                unsigned char ch = numStr.toInt(&ok,8);
+                stringValue+=ch;
+                p+=i;
+                break;
+            }
+            }
+        } else {
+            stringValue+=*p;
+            p++;
+        }
+    }
+    auto [result,value]= Utf8Decoder.decode(stringValue);
+    if (!result)
+            value = QString::fromLocal8Bit(stringValue);
+     return value;
+}
 
 GDBMIDebuggerClient::GDBMIDebuggerClient(
         Debugger *debugger,
@@ -120,7 +162,10 @@ void GDBMIDebuggerClient::run()
 
     mProcess->setWorkingDirectory(workingDir);
 
-    connect(mProcess.get(), &QProcess::errorOccurred,
+    // scope-bound context: disconnects when this function returns, before
+    // the captured local goes out of scope
+    QObject connGuard;
+    connect(mProcess.get(), &QProcess::errorOccurred, &connGuard,
                     [&](){
                         errorOccured= true;
                     });
@@ -211,9 +256,9 @@ void GDBMIDebuggerClient::runNextCmd()
     if (pCmd->command == "-var-create") {
         //hack for variable creation,to easy remember var expression
         if (clientType()==DebuggerType::LLDB_MI)
-            params = " - * "+params;
+            params = " - * \""+params+"\"";
         else
-            params = " - @ "+params;
+            params = " - @ \""+params+"\"";
     } else if (pCmd->command == "-var-list-children") {
         //hack for list variable children,to easy remember var expression
         params = " --all-values \"" + params+'\"';
@@ -384,8 +429,9 @@ void GDBMIDebuggerClient::handleLocalVariables(const QList<GDBMIResultParser::Pa
     QStringList locals;
     foreach (const GDBMIResultParser::ParseValue& varValue, variables) {
         GDBMIResultParser::ParseObject varObject = varValue.object();
-        QString name = QString(varObject["name"].value());
-        QString value = QString(varObject["value"].value());
+        QString name = fromUtf8OrLocal8Bit(varObject["name"].value());
+        QString value = fromUtf8OrLocal8Bit(varObject["value"].value());
+
         locals.append(
                     QString("%1 = %2")
                     .arg(
@@ -495,19 +541,19 @@ void GDBMIDebuggerClient::handleListVarChildren(const GDBMIResultParser::ParseOb
     emit prepareVarChildren(parentName,parentNumChild,hasMore);
     foreach(const GDBMIResultParser::ParseValue& child, children) {
         GDBMIResultParser::ParseObject childObj = child.object();
-        QString name = childObj["name"].value();
+        QString name = fromUtf8OrLocal8Bit(childObj["name"].value());
         QString exp = childObj["exp"].value();
         int numChild = childObj["numchild"].intValue(0);
-        QString value = childObj["value"].value();
+        QString value = fromUtf8OrLocal8Bit(childObj["value"].value());
         QString type = childObj["type"].value();
-        bool hasMore = childObj["has_more"].value() != "0";
+        bool childHasMore = childObj["has_more"].value() != "0";
         emit addVarChild(parentName,
                          name,
                          exp,
                          numChild,
                          value,
                          type,
-                         hasMore);
+                         childHasMore);
     }
 }
 
@@ -517,9 +563,9 @@ void GDBMIDebuggerClient::handleCreateVar(const GDBMIResultParser::ParseObject &
     if (!mCurrentCmd)
         return;
     QString expression = mCurrentCmd->params;
-    QString name = multiVars["name"].value();
+    QString name = fromUtf8OrLocal8Bit(multiVars["name"].value());
     int numChild = multiVars["numchild"].intValue(0);
-    QString value = multiVars["value"].value();
+    QString value = fromUtf8OrLocal8Bit(multiVars["value"].value());
     QString type = multiVars["type"].value();
     bool hasMore = multiVars["has_more"].value() != "0";
     emit varCreated(expression,name,numChild,value,type,hasMore);
@@ -649,8 +695,7 @@ void GDBMIDebuggerClient::processConsoleOutput(const QByteArray& line)
                 p++;
             }
         }
-        //mConsoleOutput.append(QString::fromLocal8Bit(stringValue));
-        mConsoleOutput.append(QString::fromUtf8(stringValue));
+        mConsoleOutput.append(fromUtf8OrLocal8Bit(stringValue));
     }
 }
 
@@ -800,7 +845,7 @@ void GDBMIDebuggerClient::processExecAsyncRecord(const QByteArray &line)
 
 void GDBMIDebuggerClient::processError(const QByteArray &errorLine)
 {
-    QString s = QString::fromLocal8Bit(errorLine);
+    QString s = fromUtf8OrLocal8Bit(errorLine);
     mConsoleOutput.append(s);
     int idx=s.indexOf(",msg=\"No symbol table is loaded");
     if (idx>0) {
@@ -847,7 +892,7 @@ void GDBMIDebuggerClient::processResultRecord(const QByteArray &line)
                     foreach(const QString& origLine, disOutput) {
                         QStringList subLines = textToLines(origLine);
                         foreach (const QString& s, subLines) {
-                            QString line = s;
+                            QString outputLine = s;
                             if (!s.isEmpty() && s.front().isDigit()) {
                                 QRegularExpressionMatch match = REGdbSourceLine.match(s);
     //                            qDebug()<<s;
@@ -860,17 +905,18 @@ void GDBMIDebuggerClient::processResultRecord(const QByteArray &line)
                                         if (mFileCache.contains(filename))
                                             contents = mFileCache.value(filename);
                                         else {
-                                            if (!pMainWindow->editorManager()->getContentFromOpenedEditor(filename,contents))
+                                            int version;
+                                            if (!pMainWindow->editorManager()->getContentFromOpenedEditor(filename, contents, version))
                                                 contents = readFileToLines(filename);
                                             mFileCache[filename]=contents;
                                         }
                                         if (lineno>=0 && lineno<contents.size()) {
-                                            line = QString("%1\t%2").arg(lineno+1).arg(contents[lineno]);
+                                            outputLine = QString("%1\t%2").arg(lineno+1).arg(contents[lineno]);
                                         }
                                     }
                                 }
                             }
-                            newOutput.append(line);
+                            newOutput.append(outputLine);
                         }
                     }
                     disOutput=newOutput;
@@ -1145,7 +1191,7 @@ void GDBMIDebuggerClient::setBreakpointCondition(PBreakpoint breakpoint)
 
 void GDBMIDebuggerClient::addWatch(const QString &expression)
 {
-    postCommand("-var-create", QString("\"%1\"").arg(expression));
+    postCommand("-var-create", expression);
 }
 
 void GDBMIDebuggerClient::removeWatch(PWatchVar watchVar)

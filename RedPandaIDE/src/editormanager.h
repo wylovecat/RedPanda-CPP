@@ -21,8 +21,11 @@
 #include <QSplitter>
 #include <QWidget>
 #include <QRecursiveMutex>
+#include <QDateTime>
+#include <QTimer>
+#include <functional>
 #include "utils.h"
-#include "editor.h"
+#include "editor/editor.h"
 #include "reformatter/astyleformatter.h"
 
 class MainWindow;
@@ -44,18 +47,30 @@ public:
 
     Editor* newEditor(const QString& filename, const QByteArray& encoding,
                       FileType fileType, const QString& contextFile,
-                     bool inProject, bool newFile,
+                     bool newFile,
                      QTabWidget* page=nullptr);
 
     Editor* getEditor(int index=-1, QTabWidget* tabsWidget=nullptr) const;
 
+    // true if the editor is managed (currently in a panel) and its file
+    // belongs to the open project; injected into Editor::inProject
+    bool isProjectFile(const Editor *e) const;
+
     bool closeEditor(Editor* editor, bool transferFocus=true, bool force=false);
 
     bool swapEditor(Editor* editor);
+    // create a second, fully peer view of the editor in the other panel,
+    // sharing the same QSynedit::Document; returns nullptr if the editor
+    // already has a peer view
+    Editor* splitEditor(Editor* editor);
+    // the other view sharing the editor's document (always lives in the
+    // other panel); nullptr if there is none
+    Editor* peerOf(const Editor *editor) const;
     void activeEditor(Editor *e, bool focus);
     void activeEditorAndSetCaret(Editor *e, QSynedit::CharPos pos);
 
     void saveAll();
+    bool saveAllForClose(bool force);
     bool saveAllForProject();
 
     bool projectEditorsModified();
@@ -68,7 +83,8 @@ public:
 
     Editor* getOpenedEditor(const QString &filename) const;
 
-    bool getContentFromOpenedEditor(const QString& filename, QStringList& buffer) const;
+    bool getContentFromOpenedEditor(const QString& filename, QStringList& buffer, int &version) const;
+    int getVersionOfOpenedEditor(const QString &filename) const;
 
     void getVisibleEditors(Editor*& left, Editor*& right) const;
     void updateLayout();
@@ -76,7 +92,7 @@ public:
     MainWindow * mainWindow();
 
 
-    QTabWidget *findPageControlForEditor(Editor *e);
+    QTabWidget *findPageControlForEditor(Editor *e) const;
 
     void updateEditorBookmarks();
     void updateEditorBreakpoints();
@@ -109,17 +125,35 @@ public:
 
     std::unique_ptr<BaseReformatter> createReformatterForEditor(Editor *);
 
+    using AutoSaveCondition = std::function<bool()>;
+    using AutoSaveClock = std::function<QDateTime()>;
+    void resetAutoSaveTimer();
+    void setAutoSaveEnvironment(EditorSettings *settings,
+                                AutoSaveCondition allowed,
+                                AutoSaveCondition hasProject,
+                                AutoSaveClock now);
+
 signals:
     void editorClosed();
     void editorOpenned();
+    void autoSaveFinished(int count);
+    void autoSaveError(Editor *editor, const QString &filename, const QString &reason);
 private:
+    void doAutoSave(Editor *editor);
     PCppParser sharedParser(QHash<ParserLanguage,std::weak_ptr<CppParser>> & sharedParsers, ParserLanguage language);
     void resetSharedParsers(QHash<ParserLanguage,std::weak_ptr<CppParser>> & sharedParsers);
 
     QTabWidget* getNewEditorPageControl() const;
     QTabWidget* getFocusedPageControl() const;
     void showLayout(LayoutShowType layout);
+    bool saveEditorForClose(Editor *editor, bool force);
+    void reparseEditor(Editor *editor);
     void doRemoveEditor(Editor* e);
+    // breakpoint/bookmark/caret-list shifting must run only once per shared
+    // document: exactly one view of a peer pair is connected to the
+    // structural-change signals (linesInserted/linesDeleted/lineMoved)
+    void connectStructuralSignals(Editor *e);
+    void disconnectStructuralSignals(Editor *e);
 #ifdef ENABLE_SDCC
     CompilerType getCompilerTypeForEditor(const Editor *e) const;
 #endif
@@ -140,17 +174,28 @@ private slots:
     void onEditorStatusChanged(QSynedit::StatusChanges changes);
     void onEditorFontSizeChangedByWheel(int newSize);
     void onEditorFileEncodingChanged(Editor *e);
+    void onEditorEncodingChanged(Editor *e);
+    void onEditorFileTypeChanged(Editor *e);
+    void onAutoSaveTimeout();
 private:
+    friend class TestEditorManagerAutoSave;
+    friend class TestEditorManagerReparse;
     LayoutShowType mLayout;
     QTabWidget *mLeftPageWidget;
     QTabWidget *mRightPageWidget;
     QSplitter *mSplitter;
     QWidget *mPanel;
     int mUpdateCount;
+    QHash<const QSynedit::Document*, Editor*> mStructuralWired;
     QHash<ParserLanguage,std::weak_ptr<CppParser>> mSharedParsers;
     QHash<ParserLanguage,std::weak_ptr<CppParser>> mSharedParsersForRight;
     QHash<ParserLanguage,std::weak_ptr<CppParser>> mSharedParsersForLeft;
     mutable QRecursiveMutex mMutex;
+    QTimer mAutoSaveTimer;
+    EditorSettings *mAutoSaveSettings;
+    AutoSaveCondition mAutoSaveAllowed;
+    AutoSaveCondition mAutoSaveHasProject;
+    AutoSaveClock mAutoSaveNow;
 };
 
 #endif // EDITORLIST_H

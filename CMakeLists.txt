@@ -75,6 +75,8 @@ else()
     else()
         find_package(Qt5 5.15 REQUIRED COMPONENTS ${QT_COMPONENTS})
     endif()
+    message(STATUS "Qt5_DIR = ${Qt5_DIR}")
+	message(STATUS "Qt version = ${Qt5_VERSION}")
 endif()
 
 if (${QT_VERSION_MAJOR} LESS 6)
@@ -114,6 +116,26 @@ endif()
 
 if (APP_VERSION_PRE_RELEASE)
     set(REDPANDA_VERSION "${REDPANDA_VERSION}-${APP_VERSION_PRE_RELEASE}")
+endif()
+
+# re-run configure when the version sources change, so the embedded Windows
+# version info (git commit count included) stays current
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/version.json")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git/HEAD")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/.git/HEAD")
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/.git/HEAD" GIT_HEAD_CONTENT)
+    string(STRIP "${GIT_HEAD_CONTENT}" GIT_HEAD_CONTENT)
+    if(GIT_HEAD_CONTENT MATCHES "^ref: (.+)$"
+            AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git/${CMAKE_MATCH_1}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/.git/${CMAKE_MATCH_1}")
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git/packed-refs")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/.git/packed-refs")
+    endif()
 endif()
 
 if (UNIX AND NOT APPLE)
@@ -261,6 +283,11 @@ endif()
 
 if (OVERRIDE_MALLOC)
     link_libraries(${OVERRIDE_MALLOC})
+endif()
+
+set(test_environment "QT_QPA_PLATFORM=offscreen" "LC_ALL=C")
+if(WIN32 AND EXISTS "$ENV{WINDIR}/Fonts")
+    list(APPEND test_environment "QT_QPA_FONTDIR=$ENV{WINDIR}/Fonts")
 endif()
 
 add_subdirectory(RedPandaIDE)

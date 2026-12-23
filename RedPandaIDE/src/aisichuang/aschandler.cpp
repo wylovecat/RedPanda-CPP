@@ -22,7 +22,7 @@
 #include "ascpanelwidget.h"
 #include "ascproblemlinks.h"
 
-#include "../editor.h"
+#include "../editor/editor.h"
 #include "../editormanager.h"
 #include "../mainwindow.h"
 #include "../settings.h"

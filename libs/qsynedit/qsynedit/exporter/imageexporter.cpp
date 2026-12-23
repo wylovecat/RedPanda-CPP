@@ -175,22 +175,21 @@ void ImageExporter::drawLineNumber(int index)
     mPainter->drawText(x, y, text);
 }
 
-void ImageExporter::setTokenAttribute(PTokenAttribute attri)
+void ImageExporter::setTokenAttribute(const PaintHighlightToken &token)
 {
-    mCurrentFG = attri->foreground();
-    mCurrentBG = attri->background();
+    mCurrentFG = token.foreground.isValid() ? token.foreground : mForegroundColor;
+    mCurrentBG = token.background.isValid() ? token.background : mBackgroundColor;
     mCurrentFont = mFont;
-    if (attri->styles().testFlag(FontStyle::fsBold))
+    if (token.style.testFlag(FontStyle::fsBold))
         mCurrentFont.setBold(true);
-    if (attri->styles().testFlag(FontStyle::fsItalic))
+    if (token.style.testFlag(FontStyle::fsItalic))
         mCurrentFont.setItalic(true);
-    if (attri->styles().testFlag(FontStyle::fsUnderline))
+    if (token.style.testFlag(FontStyle::fsUnderline))
         mCurrentFont.setUnderline(true);
-    if (attri->styles().testFlag(FontStyle::fsStrikeOut))
+    if (token.style.testFlag(FontStyle::fsStrikeOut))
         mCurrentFont.setStrikeOut(true);
     mFM = QFontMetrics(mCurrentFont);
     mAscent = mFM.ascent();
-    Exporter::setTokenAttribute(attri);
 }
 
 void ImageExporter::formatToken(const QString& token)

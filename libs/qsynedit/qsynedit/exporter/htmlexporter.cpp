@@ -30,9 +30,17 @@ HTMLExporter::HTMLExporter(int tabSize,const QByteArray charset):
     mReplaceReserved['<'] = "&lt;";
     mReplaceReserved['>'] = "&gt;";
     mReplaceReserved['"'] = "&quot;";
-    mReplaceReserved[' '] = "&nbsp;";
-    mReplaceReserved['\t'] = mReplaceReserved[' '].repeated(tabSize);
+    mReplaceReserved['\''] = "&apos;";
+    mReplaceReserved['\t'] = QString(" ").repeated(tabSize);
     mCreateHTMLFragment = false;
+}
+
+void HTMLExporter::clear()
+{
+    Exporter::clear();
+    mCssNames.clear();
+    mStyleTokens.clear();
+    mLastToken = PaintHighlightToken{};
 }
 
 bool HTMLExporter::createHTMLFragment() const
@@ -45,21 +53,24 @@ void HTMLExporter::setCreateHTMLFragment(bool createHTMLFragment)
     mCreateHTMLFragment = createHTMLFragment;
 }
 
-QString HTMLExporter::attriToCSS(PTokenAttribute attri, const QString &styleName)
+QString HTMLExporter::attrToCSS(const PaintHighlightToken &token, const QString &styleName)
 {
     QString result = "." + styleName + " { ";
-    if (mUseBackground && attri->background().isValid())
-        result += "background-color: " + colorToHTML(attri->background()) + "; ";
-    if (attri->foreground().isValid())
-        result += "color: " + colorToHTML(attri->foreground()) + "; ";
-    if (attri->styles().testFlag(FontStyle::fsBold))
+    if (mUseBackground && token.background.isValid())
+        result += "background-color: " + colorToHTML(token.background) + "; ";
+    if (token.foreground.isValid())
+        result += "color: " + colorToHTML(token.foreground) + "; ";
+    if (token.style.testFlag(FontStyle::fsBold))
         result += "font-weight: bold; ";
-    if (attri->styles().testFlag(FontStyle::fsItalic))
+    if (token.style.testFlag(FontStyle::fsItalic))
         result += "font-style: italic; ";
-    if (attri->styles().testFlag(FontStyle::fsUnderline))
-        result += "text-decoration: underline; ";
-    if (attri->styles().testFlag(FontStyle::fsStrikeOut))
-        result += "text-decoration: line-through; ";
+    QStringList decorations;
+    if (token.style.testFlag(FontStyle::fsUnderline))
+        decorations.append("underline");
+    if (token.style.testFlag(FontStyle::fsStrikeOut))
+        decorations.append("line-through");
+    if (!decorations.isEmpty())
+        result += "text-decoration: " + decorations.join(' ') + "; ";
     result += "}";
     return result;
 }
@@ -69,14 +80,22 @@ QString HTMLExporter::colorToHTML(const QColor &color) const
     return color.name();
 }
 
-QString HTMLExporter::getStyleName(PSyntaxer syntaxer, PTokenAttribute attri)
+QString HTMLExporter::getStyleName(PSyntaxer syntaxer, const PaintHighlightToken &token)
 {
-    QString name  = syntaxer->languageName() + '-' + attri->name();
+    QString attributeName = token.attr ? token.attr->name() : QString();
+    QString name = QString("%1-%2-%3-%4-%5-%6-%7")
+            .arg(syntaxer->languageName(), attributeName)
+            .arg(token.foreground.isValid())
+            .arg(token.foreground.rgba())
+            .arg(token.background.isValid())
+            .arg(token.background.rgba())
+            .arg(int(token.style));
     QString cssName = mCssNames.value(name);
     if (cssName.isEmpty()) {
         //cssName = makeValidName(name);
         cssName = QString("c%1").arg(mCssNames.count());
         mCssNames.insert(name,cssName);
+        mStyleTokens.insert(name, token);
     }
     return cssName;
 }
@@ -101,7 +120,7 @@ void HTMLExporter::formatAttributeDone(bool , bool , FontStyles )
 
 void HTMLExporter::formatAttributeInit(bool , bool , FontStyles )
 {
-    QString styleName = getStyleName(mSyntaxer, mLastAttri);
+    QString styleName = getStyleName(mSyntaxer, mLastToken);
     addData(QString("<span class=\"%1\">").arg(styleName));
 }
 
@@ -112,14 +131,19 @@ void HTMLExporter::formatAfterLastAttribute()
 
 void HTMLExporter::formatBeforeFirstAttribute(bool, bool, FontStyles)
 {
-    QString styleName = getStyleName(mSyntaxer, mLastAttri);
+    QString styleName = getStyleName(mSyntaxer, mLastToken);
     addData(QString("<span class=\"%1\">").arg(styleName));
 }
 
 void HTMLExporter::formatNewLine()
 {
-    addData("<br />");
-    addNewLine();
+    if (mExportLineNumber) {
+        if (!mFirstAttribute)
+            formatAfterLastAttribute();
+        addData("</td></tr><tr>");
+    } else {
+        addData("<br/>");
+    }
 }
 
 QString HTMLExporter::getFooter()
@@ -139,89 +163,77 @@ QString HTMLExporter::getFormatName()
 
 QString HTMLExporter::getHeader()
 {
-    using namespace std::placeholders;
     QString styles;
     foreach (const PTokenAttribute &pAttr, mSyntaxer->attributes()){
-        QString uniqueAttriName = getStyleName(mSyntaxer, pAttr);
-        styles.append(attriToCSS(pAttr,uniqueAttriName) + lineBreak());
+        PaintHighlightToken token{};
+        token.attr = pAttr;
+        token.foreground = pAttr->foreground();
+        token.background = pAttr->background();
+        token.style = pAttr->styles();
+        getStyleName(mSyntaxer, token);
+    }
+    for (auto it = mStyleTokens.constBegin(); it != mStyleTokens.constEnd(); ++it) {
+        styles.append(attrToCSS(it.value(), mCssNames.value(it.key())) + lineBreak());
     }
 
-    QString HTMLAsTextHeader =
-            "<html>" + lineBreak() +
-            "<head>"+ lineBreak() +
-            "<title>%1</title>" + lineBreak() +
-            "<meta http-equiv=\"Content-Type\" content=\"text/html; charset=%2\" />" + lineBreak() +
-            "<meta name=\"generator\" content=\"QSynedit HTML exporter\" />" + lineBreak() +
-            "<style type=\"text/css\">"+ lineBreak() +
-            "<!--" + lineBreak() +
-            "body { color: %3; background-color: %4; }"+ lineBreak() +
-            "%5" +
-            "-->" + lineBreak() +
-            "</style>" + lineBreak() +
-            "</head>" + lineBreak() +
-            "<body>" + lineBreak();
-    QString header = HTMLAsTextHeader
-            .arg(mTitle,
-                 QString(mCharset),
-                 colorToHTML(mForegroundColor),
-                 colorToHTML(mBackgroundColor),
-                 styles);
-    if (mCreateHTMLFragment) {
-        HTMLAsTextHeader =
-                    "<html>" + lineBreak() +
-                    "<head>"+ lineBreak() +
-                    "<meta http-equiv=\"Content-Type\" content=\"text/html; charset=%1\" />" + lineBreak() +
-                    "<meta name=\"generator\" content=\"QSynedit HTML exporter\" />" + lineBreak() +
-                    "<style type=\"text/css\">"+ lineBreak() +
-                    "<!--" + lineBreak() +
-                    "body { color: %2; background-color: %3; }"+ lineBreak() +
-                    "%4" +
-                    "-->" + lineBreak() +
-                    "</style>" + lineBreak() +
-                    "</head>" + lineBreak() +
-                    "<body>" + lineBreak();
-        header = HTMLAsTextHeader
-                    .arg(QString(mCharset),
-                         colorToHTML(mForegroundColor),
-                         colorToHTML(mBackgroundColor),
-                         styles);
-    }
-    QString result = header;
-    if (mCreateHTMLFragment) {
+    QString title;
+    if (!mCreateHTMLFragment)
+        title = "<title>" + replaceReservedChars(mTitle) + "</title>" + lineBreak();
+    QString result = "<!DOCTYPE html>" + lineBreak()
+            + "<html>" + lineBreak()
+            + "<head>" + lineBreak()
+            + title
+            + "<meta http-equiv=\"Content-Type\" content=\"text/html; charset=%1\" />" + lineBreak()
+            + "<meta name=\"generator\" content=\"QSynedit HTML exporter\" />" + lineBreak()
+            + "<style type=\"text/css\">" + lineBreak()
+            + "<!--" + lineBreak()
+            + "body { color: %2; background-color: %3; }" + lineBreak()
+            + "%4"
+            + "-->" + lineBreak()
+            + "</style>" + lineBreak()
+            + "</head>" + lineBreak()
+            + "<body>" + lineBreak();
+    result = result.arg(QString(mCharset),
+                        colorToHTML(mForegroundColor),
+                        colorToHTML(mBackgroundColor),
+                        styles);
+    if (mCreateHTMLFragment)
         result += "<!--StartFragment-->";
-    }
-    result += QString("<div style=\"font: %1pt %2;color: %3; background-color: %4; \">")
-            .arg(pixelToPoint(mFont.pixelSize()))
-            .arg(mFont.family(),
-                  colorToHTML(mForegroundColor),
-                  colorToHTML(mBackgroundColor));
-
+    result += QString("<div style=\"font-size: %1pt; font-family: '%2'; color: %3; background-color: %4; white-space: pre;\">")
+            .arg(fontPointSize())
+            .arg(replaceReservedChars(mFont.family()),
+                 colorToHTML(mForegroundColor),
+                 colorToHTML(mBackgroundColor));
     return result;
 }
 
-void HTMLExporter::setTokenAttribute(PTokenAttribute attri)
+void HTMLExporter::setTokenAttribute(const PaintHighlightToken &token)
 {
-    mLastAttri = attri;
-    Exporter::setTokenAttribute(attri);
+    mLastToken = token;
+    Exporter::setTokenAttribute(token);
 }
 
 QString HTMLExporter::getStartLineNumberString(int startLine, int endLine)
 {
-    int maxLineNumbeWidth = (QString("%1").arg(endLine ).length()+1) * pixelToPoint(mFont.pixelSize());
-    QString result =
-            QString("<table style='width:100%; border:1px; cellspacing:1px;background-color: %1; '><tr><td style=\"width: %2pt; font: %3pt '%4'; color: %5; text-align: right; padding-right: 0.5em; \">")
-            .arg(colorToHTML(mBackgroundColor))
-            .arg(maxLineNumbeWidth)
-            .arg(pixelToPoint(mFont.pixelSize()))
-            .arg(mFont.family(),
-                 colorToHTML(mLineNumberColor))
-            +lineBreak();
-    for (int i=startLine;i<=endLine;i++)
-        result+=QString("<span>%1</span><br/>").arg(i)+lineBreak();
-    result+=QString("</td><td style=\"font: %1pt '%2';\">")
-            .arg(pixelToPoint(mFont.pixelSize()))
-            .arg(mFont.family())
-            +lineBreak();
+    Q_UNUSED(startLine)
+    mLineNumberWidth = QString::number(endLine).length() + 1;
+    return QString("<table style='width:100%; border:1px; cellspacing:1px;background-color: %1; '><tr>")
+            .arg(colorToHTML(mBackgroundColor));
+}
+
+QString HTMLExporter::getLineNumberString(int line)
+{
+    QString result = QString("<td style=\"width: %1em; font: %2pt '%3'; color: %4; text-align: right; vertical-align: top; padding-right: 0.5em; white-space: nowrap;\"><span>%5</span></td>")
+            .arg(mLineNumberWidth)
+            .arg(fontPointSize())
+            .arg(replaceReservedChars(mFont.family()))
+            .arg(colorToHTML(mLineNumberColor))
+            .arg(line);
+    result += QString("<td style=\"font: %1pt '%2'; white-space: pre;\">")
+            .arg(fontPointSize())
+            .arg(replaceReservedChars(mFont.family()));
+    if (!mFirstAttribute)
+        result += QString("<span class=\"%1\">").arg(getStyleName(mSyntaxer, mLastToken));
     return result;
 }
 

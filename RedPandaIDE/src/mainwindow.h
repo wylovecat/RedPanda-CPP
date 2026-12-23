@@ -23,6 +23,7 @@
 #include <QFileSystemModel>
 #include <QElapsedTimer>
 #include <QSortFilterProxyModel>
+#include <QPointer>
 #include "common.h"
 #include "widgets/searchresultview.h"
 #include "widgets/classbrowser.h"
@@ -64,6 +65,8 @@ class QLabel;
 class QComboBox;
 class CompilerManager;
 class Editor;
+struct SymbolReferenceResults;
+enum class RenameResult;
 class Debugger;
 class CPUDialog;
 class QPlainTextEdit;
@@ -305,7 +308,7 @@ public slots:
     //editor signals
     void refreshInfosForEditor(Editor *e);
     void removeInfosForEditor();
-    void onOpenFileRequested(const QString& filename, FileType fileType, const QString& contextFile, const QSynedit::CharPos& caretPos);
+    void openFileWithContext(const QString& filename, FileType fileType, QString contextFile, const QSynedit::CharPos& caretPos);
 private:
     void executeTool(PToolItem item);
     int calIconSize(const QString &fontName, int fontPointSize);
@@ -320,7 +323,6 @@ private:
     void stretchMessagesPanel(bool open);
     void stretchExplorerPanel(bool open);
     void prepareDebugger();
-    void doAutoSave(Editor *e);
     void createCustomActions();
     void initToolButtons();
     void buildContextMenus();
@@ -339,8 +341,11 @@ private:
             const QString &objectName,
             const QString &groupName,
             QKeySequence shortcut=QKeySequence());
-    void scanActiveProject(bool parse=false);
+    void reparseActiveProject();
     void showSearchReplacePanel(bool show);
+    PSearchResults addSymbolReferenceResults(const SymbolReferenceResults &references);
+    void clearRenamePreview();
+    void showRenameError(RenameResult result);
     void clearIssues();
     void doCompileRun(RunType runType);
     void doGenerateAssembly();
@@ -372,7 +377,6 @@ private:
     void updateProblemSetName();
     void saveProblemSet(const QString& filePath);
     void setEditorEncoding(Editor *e, const QByteArray &encoding);
-
 private slots:
     void setupSlotsForProject();
     void onProjectUnitAdded(const QString &filename);
@@ -385,7 +389,8 @@ private slots:
     void updateVCSActions();
 #endif
     void invalidateProjectProxyModel();
-    void onAutoSaveTimeout();
+    void onAutoSaveFinished(int count);
+    void onAutoSaveError(Editor *editor, const QString &filename, const QString &reason);
     void onFileChanged(const QString &path);
     void onDirChanged(const QString &path);
     void onFilesViewPathChanged();
@@ -446,10 +451,8 @@ private slots:
     void onFilesViewOpen();
     void onClassBrowserGotoDeclaration();
     void onClassBrowserGotoDefinition();
-    void onClassBrowserShowInherited();
     void onClassBrowserSortByType();
     void onClassBrowserSortByName();
-    void onClassBrowserChangeScope();
     void onClassBrowserRefreshStart();
     void onClassBrowserRefreshEnd();
 
@@ -564,6 +567,7 @@ private slots:
     void on_cbSearchHistory_currentIndexChanged(int index);
 
     void on_btnSearchAgain_clicked();
+    void on_btnFindInFiles_clicked();
     void on_actionRemove_Watch_triggered();
 
     void on_actionRemove_All_Watches_triggered();
@@ -602,6 +606,8 @@ private slots:
     void on_actionGoto_Definition_triggered();
 
     void on_actionFind_references_triggered();
+
+    void on_actionLocate_in_Class_Browser_triggered();
 
     void on_actionOpen_Containing_Folder_triggered();
 
@@ -662,6 +668,7 @@ private slots:
     void on_actionExport_As_Image_triggered();
 
     void on_actionMove_To_Other_View_triggered();
+    void on_actionSplit_View_triggered();
 
     void on_actionC_C_Reference_triggered();
 
@@ -701,6 +708,7 @@ private slots:
     void on_actionTool_Window_Bars_triggered();
 
     void on_actionStatus_Bar_triggered();
+    void on_actionWord_Wrap_triggered(bool checked);
 
     void on_actionProject_triggered();
 
@@ -970,6 +978,10 @@ private:
     std::unique_ptr<CustomFileIconProvider> mFileSystemModelIconProvider;
     TodoModel *mTodoModel;
     SearchResultModel *mSearchResultModel;
+    std::shared_ptr<SymbolReferenceResults> mPendingRenameReferences;
+    PSearchResults mPendingRenameResults;
+    QPointer<Editor> mPendingRenameEditor;
+    QString mPendingRenameWord;
     BookmarkModel *mBookmarkModel;
     SearchResultTreeViewDelegate *mSearchViewDelegate;
     ClassBrowserModel *mClassBrowserModel;
@@ -993,8 +1005,6 @@ private:
 
     QMap<QWidget*, PTabWidgetInfo> mTabInfosData;
     QMap<QWidget*, PTabWidgetInfo> mTabMessagesData;
-
-    QTimer mAutoSaveTimer;
 
     CaretList mCaretList;
 
@@ -1037,11 +1047,8 @@ private:
     //actions for class browser
     QAction * mClassBrowser_Sort_By_Type;
     QAction * mClassBrowser_Sort_By_Name;
-    QAction * mClassBrowser_Show_Inherited;
     QAction * mClassBrowser_goto_declaration;
     QAction * mClassBrowser_goto_definition;
-    QAction * mClassBrowser_Show_CurrentFile;
-    QAction * mClassBrowser_Show_WholeProject;
     QWidget * mClassBrowserToolbar;
 
     //actions for files view
@@ -1129,6 +1136,7 @@ public:
     OJProblemModel *getOJProblemModel() const;
     ColorManager* colorManager() const;
     IconsManager* iconsManager() const;
+
 };
 
 extern MainWindow* pMainWindow;

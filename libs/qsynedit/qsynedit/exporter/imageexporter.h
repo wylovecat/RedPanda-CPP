@@ -73,7 +73,7 @@ protected:
     void formatBeforeFirstAttribute(bool backgroundChanged, bool foregroundChanged, FontStyles fontStyles) override;
     void formatToken(const QString& token) override;
     void formatNewLine() override;
-    void setTokenAttribute(PTokenAttribute attri) override;
+    void setTokenAttribute(const PaintHighlightToken &token) override;
     QString getFooter() override;
     QString getFormatName() override;
     QString getHeader() override;
