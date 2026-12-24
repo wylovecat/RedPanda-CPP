@@ -12,6 +12,7 @@ private slots:
     void test_type_resolver_namespace_defaults_do_not_capture_caller_bindings();
     void test_member_lookup_cache_ignores_model_changes();
     void test_type_resolution_cache_respects_bindings_and_switches();
+    void test_type_resolution_cache_reuses_empty_bindings();
     void test_type_resolver_resolves_multisegment_aliases();
     void test_type_resolver_binds_dependent_base_members();
     void test_type_resolver_expands_base_aliases_and_specializations();
@@ -53,6 +54,7 @@ private slots:
     void test_type_resolver_internal_binding_interfaces();
     void test_type_resolver_ranks_partial_function_candidates();
     void test_type_resolver_internal_type_and_lookup_interfaces();
+    void test_c_and_cpp_elaborated_type_lookup();
     void test_type_resolver_internal_constant_interfaces();
     void test_type_resolver_matches_alias_patterns_structurally();
 };

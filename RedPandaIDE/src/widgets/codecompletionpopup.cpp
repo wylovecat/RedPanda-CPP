@@ -102,6 +102,10 @@ void CodeCompletionPopup::prepareSearch(
     QMutexLocker locker(&mMutex);
     if (!isEnabled())
         return;
+    mCompletionStatementList.clear();
+    mFullCompletionStatementList.clear();
+    mUsings.clear();
+    mAddedStatements.clear();
     QCursor oldCursor = cursor();
     setCursor(Qt::CursorShape::WaitCursor);
 
@@ -599,8 +603,7 @@ void CodeCompletionPopup::getKeywordCompletionFor(const QSet<QString> &customKey
 void CodeCompletionPopup::getMacroCompletionList(const QString &fileName, int line)
 {
     const StatementMap& statementMap = mParser->statementList().childrenStatements(nullptr);
-    foreach(const std::weak_ptr<AbstractStatement>& weakStatement, statementMap.values()) {
-        PStatement statement = weakStatement.lock();
+    foreach(const PStatement &statement, statementMap.values()) {
         if (!statement)
             continue;
         if (statement->kind==StatementKind::Preprocessor)
@@ -988,9 +991,8 @@ void CodeCompletionPopup::getCompletionListForLabels(const QString &fileName, in
                 || scopeStatement->kind == StatementKind::Destructor
                 || scopeStatement->kind == StatementKind::Lambda)
                 ) {
-            foreach(const std::weak_ptr<AbstractStatement> &weakChild,
+            foreach(const PStatement &child,
                     std::dynamic_pointer_cast<Statement>(scopeStatement)->children) {
-                PStatement child = weakChild.lock();
                 if (!child)
                     continue;
                 if (child->kind == StatementKind::Label) {

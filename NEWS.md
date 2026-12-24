@@ -1,5 +1,13 @@
 Red Panda C++ Version 4.0
 
+  - fix: Do not reuse ordinary completion candidates when member resolution fails.
+  - fix: Preserve boundary ancestors when returning from nested includes.
+  - fix: Rebuild included replay records and statements together when invalidating a header hierarchy.
+  - enhancement: Own statements through their scope tree and remove global statement-list scans from invalidation.
+  - enhancement: Reuse resolver caches for empty bindings and read-only auto initializer evaluation.
+  - fix: Preserve enclosing lambda scope lookups after nested blocks and avoid linear parent-scope scans during parsing.
+  - fix: Handle C and C++ typedef struct, union, and enum declarations with correct alias identities, member completion, class-browser entries, and symbol renaming.
+  - fix: Parse elaborated struct variable declarations and self-referential members, restoring member completion and class-browser entries.
   - fix: Preserve line breaks and line-number alignment when copying syntax-highlighted HTML into Microsoft Word.
   - enhancement: auto detect encoding of gdb output.
   - enhancement: Avoid unnecessary terminal member return-type evaluation during semantic highlighting.

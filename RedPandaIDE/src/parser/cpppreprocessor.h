@@ -84,8 +84,8 @@ public:
     void setMaxIncludeNestingDepth(int depth) { mMaxIncludeNestingDepth = depth; }
 
     void addIncludePath(const QString& fileName);
-    int cppVersion() const { return mCppVersion; }
-    CppCompilerType compilerType() const { return mCompilerType; }
+    const CppParsingOptions &parsingOptions() const { return mParsingOptions; }
+    void setLanguage(ParserLanguage language) { mParsingOptions.language = language; }
     const QSet<QString>& includePaths() const {
         return mIncludePaths;
     }
@@ -146,6 +146,7 @@ private:
         QStringList boundaryPrefix;
         QHash<QString, QStringList> boundaryAncestors;
         QHash<QString, PReplayRecord> previousReplayRecords;
+        QHash<QString, PParsedFileInfo> previousFileInfos;
         QSet<QString> previousRootRecords;
         QHash<QString, int> occurrenceCounts;
         bool restartRequested = false;
@@ -179,7 +180,6 @@ private:
     }
     QString boundaryAncestor(const Session &session, const QString &fileName, int occurrence) const;
 
-    bool supportCPP23() const;
     bool stopRequested() const {
         return mStopPreprocessing || (mStopRequestedHandler && mStopRequestedHandler());
     }
@@ -311,8 +311,7 @@ private:
 
     bool mParseSystem;
     bool mParseLocal;
-    int mCppVersion = CppVersion::Cpp17;
-    CppCompilerType mCompilerType = CppCompilerType::GCC;
+    CppParsingOptions mParsingOptions;
 
     bool mStopPreprocessing = false;
     int mMaxIncludeNestingDepth = DEFAULT_MAX_INCLUDE_NESTING_DEPTH;

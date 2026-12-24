@@ -48,11 +48,13 @@ trailing return type 保存在其左侧最近的 Function derivation 中，以�
 
 ### DeclarationInfo 与 Statement 的边界
 
-DeclarationInfo 是声明产生式的临时值对象，通常保存在栈上，declarators、children 和枚举值等成员也按值保存。它不是长期语义索引，不需要 shared_ptr。Statement 是进入名称查找、代码补全、类型推导和失效清理流程的单个命名实体，由 StatementModel 通过 shared_ptr 唯一持有；StatementMap 是 `command -> weak_ptr<Statement>` 的多重索引，不承担所有权。
+DeclarationInfo 是声明产生式的临时值对象，通常保存在栈上，declarators、children 和枚举值等成员也按值保存。它不是长期语义索引，不需要 shared_ptr。Statement 是进入名称查找、代码补全、类型推导和失效清理流程的单个命名实体，由 StatementModel 的 owning scope tree 通过 shared_ptr 唯一持有；StatementMap 是 `command -> shared_ptr<Statement>` 的多重 owning map，FileInfo 等其它索引使用 weak_ptr。
 
 CppStatementBuilder 是两者之间唯一的创建层。Parser 每得到一个可提交的 DeclarationInfo，就在继续后续声明前调用创建层，不积累整文件的 DeclarationInfo，也不延迟到代码补全时转换。转换后 DeclarationInfo 随作用域结束释放。解析失败的声明不提交；未闭合但已按文件尾恢复的有效声明仍可提交。
 
 转换不是一对一复制。例如 `int a, *p, f(double value), (*pf)(char);` 只产生一个 DeclarationInfo，但会创建 a、p、f、pf 四个 Statement，并为 f 的参数 value 另建 Parameter Statement。class/namespace 的 children 递归转换为 Statement 作用域树，枚举值也分别创建 Statement。Statement 额外记录 parentScope、fullName、声明与定义文件、跨边界祖先及各类 weak 索引关系。
+
+typedef class/struct/union/enum 的 trailing declarators 逐项处理。C++ 中，具名实际类型、同名、无 derivations 的直接 typedef/using 是同一类型的重新声明，不另建独立 Alias Statement，但保留源码 occurrence；`typedef struct Node { ... } Node, *PNode;` 因而只折叠 Node，保留 `PNode -> Node *`。C 中 tag 与普通 typedef 名始终保留不同 Statement，即使同名同目标也可分别查找和 Rename；`typedef struct Node *Node` 是指针别名而不是同名重新声明。匿名类型始终保留内部生成的实际 Class/Enum Statement，每个 typedef 保留自己的指针、数组等 derivations，内部名不成为用户可见 tag。独立 `typedef struct Node Node;` 与带定义形式共用这些规则。Builder 不查找或解析 typedef/using alias 的目标；`using Node = struct Node` 直接由语法生成 declaration-only Class candidate 并复用 mergeDeclaration，无前置 Class 时也能创建 incomplete Class。普通 Alias 只保存目标 TypeInfo，待使用处解析。
 
 普通变量、typedef/using 别名、枚举值、参数和标签的声明位置同时就是定义位置，必须填写 definition occurrence 并设置 HasDefinition。extern 变量、无函数体函数以及类/枚举前置声明保持 declaration-only；有函数体或 `=default` 的函数具有 definition。`=delete` 声明保留为 declaration-only Statement，用于名称查找和展示，但不作为可用重载候选，也不提供 definition 跳转。没有有效源码位置的 hard define 不参与跳转。
 
@@ -68,11 +70,11 @@ internalParse 在声明分析前统一收集预处理输出中的 `#define`，�
 
 ### 声明产生式与错误恢复
 
-`parseScope()` 分别分发 namespace、class、enum、using/alias、template 和普通声明。普通声明由 `parseDeclSpecifierSeq()`、`parseDeclarator()` 和声明后缀组成；一条声明共享 DeclSpecifierInfo，每个 declarator 分别生成 TypeInfo 和 Statement。namespace/class/enum 保留各自产生式，不强行套入普通 declarator。构造函数识别只收集限定名各段的标识符文本，并跳过配对模板参数；只有这些文本用于判断类内名称是否等于当前类名、类外是否符合 `A::A`。模板参数不参与构造函数识别，避免在每次说明符循环中重复进行类型语义解析。识别路径只配平并推进游标，不生成模板原文；只有真正的类型解析需要保存类型信息时才读取原文。配对括号优先使用 matchIndex 识别；需要比较尖括号等运算符文本时，先判断 TokenKind::Operator，再在同一个分支中比较具体文本，避免对标识符和字面量做无意义比较。
+`parseScope()` 分别分发 namespace、class、enum、using/alias、template 和普通声明。普通声明由 `parseDeclSpecifierSeq()`、`parseDeclarator()` 和声明后缀组成；一条声明共享 DeclSpecifierInfo，每个 declarator 分别生成 TypeInfo 和 Statement。namespace/class/enum 保留各自产生式，不强行套入普通 declarator。非 typedef 的 class/struct/union 开头声明先前瞻限定类型名之后的位置：类定义需要 `{` 或 `:`，前置声明使用 `;`，`final` 只有后随 `{` 或 `:` 时才属于类头；后随变量名、指针、引用或函数 declarator 等内容时回到普通声明产生式。因此 `struct Node value;` 和类体内的 `struct Node *next;` 都生成变量 Statement，而 `struct Node {};`、`struct Node;` 仍由 class 产生式处理。typedef 的同名重新声明和匿名类型完整规则见 `history/elaborated-type-and-typedef-2026-12-23.md` 及本文 Statement 建模段。构造函数识别只收集限定名各段的标识符文本，并跳过配对模板参数；只有这些文本用于判断类内名称是否等于当前类名、类外是否符合 `A::A`。模板参数不参与构造函数识别，避免在每次说明符循环中重复进行类型语义解析。识别路径只配平并推进游标，不生成模板原文；只有真正的类型解析需要保存类型信息时才读取原文。配对括号优先使用 matchIndex 识别；需要比较尖括号等运算符文本时，先判断 TokenKind::Operator，再在同一个分支中比较具体文本，避免对标识符和字面量做无意义比较。
 
 声明入口按关键字角色分类，不能把任意保留字当作用户类型名。语句、控制流、字面量和表达式专用关键字不能开始声明，普通声明解析直接失败并由外层语句扫描跳过，因此 `return value;` 不会生成局部变量 Statement。`alignas`、`_Pragma`、两种 GNU `__attribute` 拼写和 `__extension__` 在 Tokenizer 中跳过其标记及配对区域，保留后续声明；`export` 在 template/声明前缀中消费。当前不生成 concept Statement，concept 定义按不支持语法跳过。`final`、`override` 等上下文标识符只在对应 declarator 后缀处理，不进入全局拒绝集合。
 
-Preprocessor 从 hard define `__clang__` 得出编译器类型。CppParser 使用同一份 CppEvaluationOptions 构造 CppSyntaxParser/CppDeclarationParser，并通过既有 StatementBuilder 路径提供给 Resolver；模板实参的临时 DeclarationParser 和函数体子解析器也继承该配置。扩展说明符先查标准集合，再按 GCC 或 Clang 查对应静态 QSet。两者共有的 GNU 扩展分别列入两套能力集合，不能误称为标准语法；Clang 的 MS extensions 也不得在 GCC 配置下生效。
+Preprocessor 的 Configuration 以唯一 `CppParsingOptions` 保存当前 `ParserLanguage`、GCC/Clang 类型、C 标准和 C++ 标准。Editor 通过 `CppParser::setLanguage()` 设置语言；hard define `__cplusplus`、`__STDC_VERSION__` 和 `__clang__` 分别更新对应版本或编译器家族，不覆盖语言选择。CppParser 使用同一份配置快照构造 CppSyntaxParser/CppDeclarationParser，并通过既有 StatementBuilder 路径提供给 Resolver；模板实参的临时 DeclarationParser 和函数体子解析器也继承该配置。扩展说明符先查标准集合，再按 GCC 或 Clang 查对应静态 QSet。两者共有的 GNU 扩展分别列入两套能力集合，不能误称为标准语法；Clang 的 MS extensions 也不得在 GCC 配置下生效。
 
 成员函数模板的类外定义可以包含多层连续 `template<...>` 前缀；声明解析逐层消费并按外层到内层顺序累计模板形参，不能把剩余前缀交给普通 declarator。`extern template` 是显式实例化声明而不是模板声明前缀：保留 `extern` 属性并消费这两个 token 后，按后续 class 或函数声明正常分派。
 
@@ -80,7 +82,7 @@ Preprocessor 从 hard define `__clang__` 得出编译器类型。CppParser 使�
 
 模板参数试探不得越过当前表达式或语句。分号和 include 文件边界直接使试探失败；非负且小于当前索引的 matchIndex 表示遇到 `)`、`]`、`}` 等闭合符，也立即失败。`(`、`[`、`{` 等开括号则由 matchIndex 大于当前索引的配对分支跳过。这样，`if (value < limit)` 中的比较运算符不会导致 `<...>` 试探扫到后续无关声明。
 
-CppPreprocessor 从 hard define `__cplusplus` 保存去除整数后缀后的版本值，并通过 `cppVersion()` 提供查询；CppParser 的同名公共接口在锁内读取该值。测试依据 Parser 实际取得的版本选择对应标准库场景，不根据请求使用的 `-std=` 参数猜测实际预处理结果。
+CppPreprocessor 从 hard define `__cplusplus` 和 `__STDC_VERSION__` 保存去除整数后缀后的版本值。`CppParser::parsingOptions()` 在锁内返回包含语言、编译器家族和两种标准值的配置快照；内部已持锁路径使用 `doParsingOptions()`。测试依据 Parser 实际取得的配置选择对应标准库场景，不根据请求使用的 `-std=` 参数猜测实际预处理结果。
 
 前瞻和试探只移动 TokenCursor 并创建临时结构。Statement、作用域、namespace occurrences 和继承状态只在声明结构确定后提交；class/function 可在头部确定后创建自身 Statement，再进入正文。模板形参查找层使用作用域保护，失败和提前返回都必须弹出。
 
@@ -132,7 +134,7 @@ class/namespace/function 以 bodyRange 建立作用域；for/if/catch 等 Block 
 
 ### Statement 所有权
 
-StatementModel 是 Statement 的唯一所有权中心，在生产配置中保存全量 Statement 列表。全局索引、children、作用域索引和 ParsedFileInfo::statements 都只保存 weak_ptr；TypeInfo 的声明引用也遵守同一规则。namespace A::B::C 按真实嵌套关系建立。命名 namespace 按实际 fullName 全局合并，inline/匿名可见性通过 InlineAliasStatement 表达，不另维护 namespace 专用 fullName 索引。
+StatementModel 是 Statement 的唯一所有权中心，所有权由根 StatementMap 和 children 组成的 scope tree 承担，不保存全量 StatementList。全局索引和 FileInfo 分别使用强 owning map 与 WeakStatementMap；parentScope、InlineAlias target、TypeInfo 声明引用和位置索引仍为 weak_ptr。不得另建全局扁平 Statement 容器或返回全量列表。namespace A::B::C 按真实嵌套关系建立；命名 namespace 按实际 fullName 全局合并，inline/匿名可见性通过 InlineAliasStatement 表达，不另维护 namespace 专用 fullName 索引。
 
 查询时将 weak 引用临时 lock 为 PStatement，保证本次操作期间对象存活。新增、声明属性合并、失效删除和 clear 都必须同步维护 children、occurrences 和 InlineAlias。weak_ptr 只避免所有权环，不能代替索引清理。Statement 的释放不再取决于哪个文件记录最后引用它。
 
@@ -163,6 +165,8 @@ expression 的类型必须首先由表达式求值独立确定，结构化绑定
 SourcePosition 由 0 基 line/ch 组成，SourceRange 使用包含端点的起止位置。Statement 分别记录声明和定义范围；class/namespace/function 的作用域使用 bodyRange。未闭合到文件尾时，范围在文件内最后 token 处结束，不产生无效跨文件位置。
 
 CppScope 保存完整 SourceRange 和父索引。查询先按起点二分找到最后一个起点不大于目标位置的 scope；若目标超出其结束位置，则沿父索引向外层回退，直到找到包含目标的范围或到达全局。复杂度为 O(log 节点数 + 嵌套深度)，不需要通用 interval tree。
+
+构建期不再按 parent Statement 全表搜索。`StatementBuildContext::parentScopeIndex` 随递归构建栈传递，`addScope()` 返回新节点索引并写入 childContext；文件切换时索引随 fileInfo 清空。Class/Function/Block/Namespace/Lambda 都先登记祖先 scope 再构建后代，祖先起点不晚于后代，活动祖先索引不会被有序插入移动。Lambda 先登记 operator() body scope，再构建 children，返回类型等派生信息最后补。`mScopes` 的排序与 parentIndex 只服务位置查询，不使用 `lastScope()` 表示构建父节点。
 
 测试必须同时校验声明/定义位置、body 范围、嵌套和兄弟范围、范围外的全局位置，以及同一行内按 ch 区分的作用域。文件结束和 include 返回路径也纳入范围测试。
 

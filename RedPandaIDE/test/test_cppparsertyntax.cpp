@@ -56,7 +56,12 @@ void TestCppParserSyntax::test_cppreference_class_syntax()
              "S::NORTH", "S::NestedS", "S::NestedS::s", "S::d5", "S::d6",
              "S::value_type", "S::pointer_type", "M::M", "M::operator()",
              "Base::d", "Derived::d", "MemberTemplates::f",
-             "MemberTemplates::NestedS", "MemberTemplates::NestedS::s"}) {
+             "MemberTemplates::NestedS", "MemberTemplates::NestedS::s",
+             "ElaboratedNode::value", "ElaboratedNode::next", "elaboratedValue",
+             "TypedefNode", "TypedefNode::value", "TypedefNode::next", "PTypedefNode",
+             "ForwardTypedef", "TypedefUnion", "TypedefUnion::value",
+             "TypedefEnum", "TypedefEnumerator", "UsingElaboratedNode",
+             "UsingElaboratedNode::value"}) {
         QVERIFY2(mParser->findStatement(QString::fromLatin1(name)), name);
     }
 }
@@ -247,7 +252,7 @@ void TestCppParserSyntax::test_gnu_declaration_extensions()
         init_parser();
         if (compilerType == CppCompilerType::Clang)
             mParser->addHardDefineByLine("#define __clang__ 1");
-        QCOMPARE(mParser->compilerType(), compilerType);
+        QCOMPARE(mParser->parsingOptions().compilerType, compilerType);
         QTemporaryDir tmp;
         QVERIFY(tmp.isValid());
         QString file = tmp.filePath("extension.cpp");

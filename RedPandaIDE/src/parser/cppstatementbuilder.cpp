@@ -378,8 +378,9 @@ qlonglong evaluateIntegerConstant(const QString &text, const QHash<QString, qlon
 }
 }
 
-CppStatementBuilder::CppStatementBuilder(StatementModel &model, const CppEvaluationOptions &options)
-    : mModel(model), mTypeResolver(model, nullptr, options), mTypeOperations(mTypeResolver),
+CppStatementBuilder::CppStatementBuilder(StatementModel &model, const CppParsingOptions &options)
+    : mModel(model), mOptions(options),
+      mTypeResolver(model, nullptr, options), mTypeOperations(mTypeResolver),
       mExpressionEvaluator(model, mTypeResolver, mTypeOperations)
 {
 }
@@ -396,10 +397,10 @@ QList<PStatement> CppStatementBuilder::doFindDeclarationRemainder(
     if (parts.count() == 1) {
         const auto candidates = mModel.childrenStatements(statement->parentScope).values(
                     statement->command);
-        for (const std::weak_ptr<AbstractStatement> &weak : candidates) {
-            PStatement candidate = resolveInlineAlias(weak.lock());
-            if (candidate)
-                result.append(candidate);
+        for (const PStatement &candidate : candidates) {
+            PStatement resolved = resolveInlineAlias(candidate);
+            if (resolved)
+                result.append(resolved);
         }
         return result;
     }
@@ -415,10 +416,10 @@ QList<PStatement> CppStatementBuilder::doFindDeclarationRemainder(
         QList<PStatement> next;
         for (const PStatement &scope : current) {
             const auto candidates = mModel.childrenStatements(scope).values(parts[i]);
-            for (const std::weak_ptr<AbstractStatement> &weak : candidates) {
-                PStatement candidate = resolveInlineAlias(weak.lock());
-                if (candidate)
-                    next.append(candidate);
+            for (const PStatement &candidate : candidates) {
+                PStatement resolved = resolveInlineAlias(candidate);
+                if (resolved)
+                    next.append(resolved);
             }
         }
         current = next;
@@ -437,8 +438,8 @@ QList<PStatement> CppStatementBuilder::doFindStatements(const QString &qualified
 
     QList<PStatement> result;
     const auto candidates = mModel.childrenStatements().values(parts.first());
-    for (const std::weak_ptr<AbstractStatement> &weak : candidates) {
-        if (PStatement candidate = weak.lock())
+    for (const PStatement &candidate : candidates) {
+        if (candidate)
             result += doFindDeclarationRemainder(candidate, parts);
     }
     return result;
@@ -451,8 +452,8 @@ PStatement CppStatementBuilder::doFindDeclarationToMerge(
     if (context.scope == StatementScope::Local) {
         const auto directCandidates = mModel.childrenStatements(context.parentScope).values(
                     candidate->command);
-        for (const std::weak_ptr<AbstractStatement> &weak : directCandidates) {
-            if (PStatement existing = weak.lock())
+        for (const PStatement &existing : directCandidates) {
+            if (existing)
                 candidates.append(existing);
         }
     } else {
@@ -598,12 +599,13 @@ QList<std::weak_ptr<AbstractStatement>> CppStatementBuilder::build(
     if (declaration.kind == DeclarationKind::Block) {
         PStatement block = createBlock(declaration, context);
         mModel.add(block);
-        if (context.fileInfo) {
-            context.fileInfo->addStatement(block);
-            context.fileInfo->addScope(declaration.range, block, context.parentScope);
-        }
         result.append(block);
         StatementBuildContext childContext = context;
+        if (context.fileInfo) {
+            context.fileInfo->addStatement(block);
+            childContext.parentScopeIndex = context.fileInfo->addScope(
+                        declaration.range, block, context.parentScopeIndex);
+        }
         childContext.parentScope = block;
         childContext.scope = StatementScope::Local;
         childContext.accessibility = StatementAccessibility::None;
@@ -621,6 +623,52 @@ QList<std::weak_ptr<AbstractStatement>> CppStatementBuilder::build(
         return result;
     }
 
+    if (declaration.kind == DeclarationKind::Alias && mOptions.isCPlusPlus()
+            && declaration.declarators.count() == 1
+            && declaration.specifiers.type.derivations.isEmpty()
+            && declaration.specifiers.type.qualifiers == TypeQualifiers()) {
+        const DeclaratorInfo &declarator = declaration.declarators.first();
+        DeclarationInfo redeclaration;
+        redeclaration.fileName = declaration.fileName;
+        redeclaration.range = declaration.range;
+        redeclaration.accessibility = declaration.accessibility;
+        redeclaration.specifiers.properties = declaration.specifiers.properties;
+        QString targetName;
+        const QString &typeName = declaration.specifiers.type.qualifiedName;
+        if (typeName.startsWith("struct ")) {
+            redeclaration.kind = DeclarationKind::Class;
+            redeclaration.classKey = ClassKey::Struct;
+            targetName = typeName.mid(7);
+        } else if (typeName.startsWith("class ")) {
+            redeclaration.kind = DeclarationKind::Class;
+            redeclaration.classKey = ClassKey::Class;
+            targetName = typeName.mid(6);
+        } else if (typeName.startsWith("union ")) {
+            redeclaration.kind = DeclarationKind::Class;
+            redeclaration.classKey = ClassKey::Union;
+            targetName = typeName.mid(6);
+        } else if (typeName.startsWith("enum class ")) {
+            redeclaration.kind = DeclarationKind::Enum;
+            redeclaration.enumScoped = true;
+            targetName = typeName.mid(11);
+        } else if (typeName.startsWith("enum struct ")) {
+            redeclaration.kind = DeclarationKind::Enum;
+            redeclaration.enumScoped = true;
+            targetName = typeName.mid(12);
+        } else if (typeName.startsWith("enum ")) {
+            redeclaration.kind = DeclarationKind::Enum;
+            targetName = typeName.mid(5);
+        }
+        if (!targetName.isEmpty() && targetName == declarator.name) {
+            DeclaratorInfo targetDeclarator;
+            targetDeclarator.name = targetName;
+            targetDeclarator.position = declarator.position;
+            targetDeclarator.namePosition = declarator.namePosition;
+            redeclaration.declarators.append(targetDeclarator);
+            return build(redeclaration, context);
+        }
+    }
+
     int firstVariable = 0;
     if (declaration.kind == DeclarationKind::Class
             || declaration.kind == DeclarationKind::Enum
@@ -633,6 +681,14 @@ QList<std::weak_ptr<AbstractStatement>> CppStatementBuilder::build(
         const DeclaratorInfo &declarator = declaration.declarators[i];
         if (isDeductionGuide(declaration, declarator))
             continue;
+        if (i >= firstVariable && firstVariable > 0 && mOptions.isCPlusPlus()
+                && (declaration.kind == DeclarationKind::Class
+                    || declaration.kind == DeclarationKind::Enum)
+                && !declaration.declarators.first().name.isEmpty()
+                && declarator.name == declaration.declarators.first().name
+                && declarator.derivations.isEmpty()) {
+            continue;
+        }
         StatementKind kind;
         if (i < firstVariable) {
             switch (declaration.kind) {
@@ -697,7 +753,11 @@ QList<std::weak_ptr<AbstractStatement>> CppStatementBuilder::build(
         if (i >= firstVariable && firstVariable > 0
                 && (declaration.kind == DeclarationKind::Class
                     || declaration.kind == DeclarationKind::Enum)) {
-            std::dynamic_pointer_cast<Statement>(statement)->typeInfo.qualifiedName = declaration.declarators.first().name;
+            PStatement actualType = result.isEmpty() ? PStatement() : result.first().lock();
+            auto normal = std::dynamic_pointer_cast<Statement>(statement);
+            normal->typeInfo.qualifiedName = actualType
+                    ? actualType->fullName : declaration.declarators.first().name;
+            normal->typeInfo.declaration = actualType;
         }
         PStatement merged = mergeDeclaration(
                     statement, externalLocalDeclaration ? declarationContext : context);
@@ -707,18 +767,20 @@ QList<std::weak_ptr<AbstractStatement>> CppStatementBuilder::build(
             mModel.add(statement);
             createInlineAliases(statement, declarationContext);
         }
+        int bodyScopeIndex = -1;
         if (context.fileInfo) {
             context.fileInfo->addStatement(statement);
             if (declaration.bodyRange.isValid()
                     && (kind == StatementKind::Class || kind == StatementKind::Namespace
                         || isFunction(declarator))) {
-                context.fileInfo->addScope(declaration.bodyRange, statement, context.parentScope);
+                bodyScopeIndex = context.fileInfo->addScope(
+                            declaration.bodyRange, statement, context.parentScopeIndex);
             }
         }
         result.append(statement);
 
         if (i == 0 && (kind == StatementKind::Class || kind == StatementKind::Namespace))
-            buildChildren(declaration, context, statement);
+            buildChildren(declaration, context, statement, bodyScopeIndex);
         if (i == 0 && (kind == StatementKind::EnumType || kind == StatementKind::EnumClassType)) {
             QHash<QString, qlonglong> enumeratorValues;
             qlonglong nextEnumeratorValue = 0;
@@ -801,7 +863,7 @@ QList<std::weak_ptr<AbstractStatement>> CppStatementBuilder::build(
                     if (context.fileInfo)
                         context.fileInfo->addStatement(funcVariable);
                 }
-                buildChildren(declaration, context, statement);
+                buildChildren(declaration, context, statement, bodyScopeIndex);
             }
         }
     }
@@ -943,7 +1005,6 @@ PStatement CppStatementBuilder::createStatement(const DeclarationInfo &declarati
             if (!declaration.rangeExpression.isEmpty() && evaluationContext)
                 evaluationContext = evaluationContext->parentScope.lock();
             CppTypeResolver::EvaluationContext evaluation;
-            evaluation.allowModelChanges = true;
             EvalResult evaluated = mExpressionEvaluator.evaluate(tokenizer, evaluationContext,
                                                                  &evaluation);
             if (evaluated.isValid()) {
@@ -1111,18 +1172,19 @@ void CppStatementBuilder::createInlineAliasesForChildren(
     StatementBuildContext childContext = context;
     childContext.parentScope = nameSpace;
     const auto children = mModel.childrenStatements(nameSpace).values();
-    for (const std::weak_ptr<AbstractStatement> &weak : children) {
-        if (PStatement child = weak.lock())
+    for (const PStatement &child : children) {
+        if (child)
             createInlineAliases(child, childContext);
     }
 }
 
 void CppStatementBuilder::buildChildren(const DeclarationInfo &declaration,
                                         const StatementBuildContext &context,
-                                        const PStatement &parent)
+                                        const PStatement &parent, int parentScopeIndex)
 {
     StatementBuildContext childContext = context;
     childContext.parentScope = parent;
+    childContext.parentScopeIndex = parentScopeIndex;
     if (parent->kind == StatementKind::Class)
         childContext.scope = StatementScope::ClassLocal;
     else if (parent->kind == StatementKind::Namespace)
@@ -1135,8 +1197,10 @@ void CppStatementBuilder::buildChildren(const DeclarationInfo &declaration,
         StatementBuildContext actualContext = childContext;
         if (!child.fileName.isEmpty())
             actualContext.fileName = child.fileName;
-        if (actualContext.fileName != context.fileName)
+        if (actualContext.fileName != context.fileName) {
             actualContext.fileInfo = nullptr;
+            actualContext.parentScopeIndex = -1;
+        }
         build(child, actualContext);
     }
 }
@@ -1161,8 +1225,7 @@ QList<std::weak_ptr<AbstractStatement>> CppStatementBuilder::buildNamespace(
         PStatement statement;
         if (!part.isEmpty()) {
             const auto candidates = mModel.childrenStatements(current.parentScope).values(part);
-            for (const std::weak_ptr<AbstractStatement> &weak : candidates) {
-                PStatement candidate = weak.lock();
+            for (const PStatement &candidate : candidates) {
                 if (candidate && candidate->kind == StatementKind::Namespace) {
                     statement = candidate;
                     break;
@@ -1194,9 +1257,11 @@ QList<std::weak_ptr<AbstractStatement>> CppStatementBuilder::buildNamespace(
     }
     if (!result.empty()) {
         PStatement statement = result.first().lock();
+        int scopeIndex = -1;
         if (context.fileInfo && declaration.bodyRange.isValid())
-            context.fileInfo->addScope(declaration.bodyRange, statement, statement->parentScope.lock());
-        buildChildren(declaration, current, statement);
+            scopeIndex = context.fileInfo->addScope(
+                        declaration.bodyRange, statement, context.parentScopeIndex);
+        buildChildren(declaration, current, statement, scopeIndex);
     }
     return result;
 }
@@ -1322,9 +1387,11 @@ void CppStatementBuilder::buildLambdas(const QVector<std::shared_ptr<LambdaInfo>
             if (context.fileInfo)
                 context.fileInfo->addStatement(parameterStatement);
         }
-        buildChildren(*info->body, context, call);
+        int scopeIndex = -1;
         if (context.fileInfo)
-            context.fileInfo->addScope(info->body->bodyRange, call, context.parentScope);
+            scopeIndex = context.fileInfo->addScope(
+                        info->body->bodyRange, call, context.parentScopeIndex);
+        buildChildren(*info->body, context, call, scopeIndex);
 
         if (!info->hasTrailingReturnType) {
             if (info->returnExpression.isEmpty()) {

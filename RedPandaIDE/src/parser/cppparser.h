@@ -123,9 +123,8 @@ public:
     bool isProjectHeaderFile(const QString& fileName) const;
     bool isSystemHeaderFile(const QString& fileName) const;
     void parseHardDefines();
-    CppCompilerType compilerType() const;
+    CppParsingOptions parsingOptions() const;
     bool parsing() const;
-    int cppVersion() const;
     static void prepareForApplicationExit();
     void stopParsing();
     void resetForReuse();
@@ -174,9 +173,11 @@ private:
     void internalParseHardDefines();
     bool shouldStopParsing() const;
     void clearAnalysisResults();
-    CppEvaluationOptions evaluationOptions() const;
+    CppParsingOptions doParsingOptions() const;
     void invalidateSingleFile(const QString& fileName);
-    void removeStatementsInFile(const QString &fileName);
+    void removeStatementsInFile(
+            const QString &fileName,
+            const QHash<QString, PParsedFileInfo> &previousFileInfos = {});
     void invalidateOutsideBoundaryFiles(const QString &fileName);
     QSet<QString> outsideBoundaryFiles(const QString &fileName) const;
     void internalInvalidateFiles(const QSet<QString>& files);
@@ -222,7 +223,6 @@ private:
     };
 
     int mParserId;
-    ParserLanguage mLanguage;
     int mSerialCount;
     QString mSerialId;
     int mUniqId;

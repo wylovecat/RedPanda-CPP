@@ -19,7 +19,7 @@ pp-token 宏展开器不在本次重写范围内。
 
 - **Session**：一次 `preprocess()` 的临时状态，包括 include 栈、当前行游标、分支栈、当前文件、本轮有序跨边界前缀和文件内容缓存。每轮从空状态开始。
 - **Registry**：跨 preprocess 轮次保留的派生分析结果，包括文件记录、include 闭包、replay 记录和延迟失效集合。
-- **Configuration**：调用方提供的项目上下文和输入配置，包括项目文件、include 路径、hard defines、编译器类型、语言版本和扫描选项；不属于解析产生的 Registry。
+- **Configuration**：调用方提供的项目上下文和输入配置，包括项目文件、include 路径、hard defines 和扫描选项；唯一 `CppParsingOptions` 保存解析语言、编译器类型、C 标准和 C++ 标准。它们不属于解析产生的 Registry。
 - **边界外文件**：当前 TU 根文件和项目文件。被编辑器作为根打开的文件始终属于边界外。
 - **边界内文件**：编译器 include 路径中的文件，以及通过 include 路径找到但不属于项目的文件。非项目文件位于项目 include 路径中时仍属于边界内。
 - **跨边界头文件**：由边界外文件直接或经边界外文件链包含进入的边界内文件。直接作为根打开的系统文件也构成一次跨边界进入。
@@ -70,13 +70,13 @@ Registry 只保存以下跨轮状态：
 
 replayRecords 的 key 就是当前有效的 replay 根集合，不再维护同义的 scannedFiles。文件元数据也如上所述并入 FileInfo，不保留独立的 fileMetadata 映射。
 
-Project files、include 路径、hard defines、编译器类型、语言版本和扫描选项属于 Configuration，与 Registry 并列保存。清理 Registry 不得隐式清空这些输入配置；完整 reset 清 project files、include paths 和 hard defines，并重置编译器类型与 C++ 版本，保留扫描选项、include 最大嵌套深度和回调。
+Project files、include 路径、hard defines、`CppParsingOptions` 和扫描选项属于 Configuration，与 Registry 并列保存。清理 Registry 不得隐式清空这些输入配置；完整 reset 清 project files、include paths 和 hard defines，并重置编译器类型、C 标准和 C++ 版本，保留当前解析语言、扫描选项、include 最大嵌套深度和回调。
 
 ### 3.4 Statement 位置与归属
 
 所有 Statement 使用 `StatementOccurrence` 记录一次源码出现的实际文件、SourceRange、跨边界祖先和声明属性。declaration 是可多值集合，definition 保存当前唯一位置及 `HasDefinition`，不重复存入 declarations。导航时通过辅助函数选择位置：declaration 导航优先当前文件中的 declaration，其次使用其它 declaration，最后才回退 definition；definition 导航只接受实际 definition。
 
-StatementBuilder 始终把 statement 和 scope 写入实际文件的 FileInfo；StatementModel 仍是 Statement 的唯一所有权中心，FileInfo 只保存弱引用索引。每个 declaration 文件和 definition 文件都登记索引。
+StatementBuilder 始终把 statement 和 scope 写入实际文件的 FileInfo；StatementModel 通过 owning scope tree 持有 Statement，FileInfo 只保存弱引用索引。每个 declaration 文件和 definition 文件都登记索引。扫描需要新建 FileInfo 时，先把被替换的旧 FileInfo 保存到 Session::previousFileInfos；replay 重启保留最早旧快照。Builder 前按当前 include 闭包和这些旧快照清理对应 occurrence，不能因新 FileInfo 尚未建立 Statement 索引而扫描全局模型。
 
 失效按 occurrence 和 definition 分别处理：
 
@@ -116,6 +116,8 @@ namespace 的每次出现都登记为 declaration occurrence，剩余 occurrence
 
 前缀必须包含 replay 生效的记录；否则首轮记录的前缀在第二轮永远无法匹配。保护 no-op 不能追加，否则“上轮被跳过、本轮首次真正生效”的场景会误命中。不再使用 `allBoundaryEntriesReplayed` 阻止后续 replay；每个旧 occurrence 独立校验，任何不一致统一由整体重启处理。
 
+FileBoundary 同时包含进入文件和子 include 结束后返回包含者两种标记。openInclude 记录进入标记的 boundaryAncestor；closeInclude 生成返回标记时，也必须为包含者追加同一 boundaryAncestor。Parser 按文件消费全部 FileBoundary 的序号读取归属，不能只记录 openInclude 后在越界时把空字符串当成合法边界外归属。
+
 完整 include guard 的宏与重复包含跳过在 Session 级生效，但 guard 闭合必须按当前文件判断。`ParsedFile::guardBranchDepth` 记录 guard 打开前的 Session 分支深度，`-1` 表示非 guard 候选；只有 `#endif` 后恢复到该深度且 guard 宏已定义，才把当前文件标记为 guard 闭合。外层文件尚未结束的条件分支不得阻止内层文件完成 guard 识别。
 
 ### 4.3 Replay 与重扫
@@ -154,6 +156,8 @@ D = {A}
 ```
 
 include 闭包覆盖直接和间接内容包含者；boundaryPrefix 覆盖生效顺序依赖，即使对应记录并不包含 A，也不能继续复用。每条 ReplayOccurrence 保存自己的闭包和有序前缀，因此一次遍历现有 Record 的 occurrence 即可覆盖所有后缀，无需递归扫描 directIncludes、增加索引或执行迭代求闭包。位于 A 之前且不依赖 A 的记录必须保留。
+
+Parser 的显式 `invalidateFileAndDependents()` 表示调用方要求重建整个头文件层级，除上述依赖集合外还加入 A 的旧 include 闭包，保证嵌套 ReplayRecord 与 Statement 同步重建。该额外范围不得下沉到 Preprocessor 的 stamp/replay 自动失效规则，否则会过度失效仍合法的独立 replay。
 
 共享内部头的后续边界记录也按上述规则立即失效，不需要转移 Statement 所有权。真实文件变化导致的局部失效仍先清理对应旧 Statement 和 define/undef；旧 occurrence 条件不一致则使用第 4.3 节的整体重启，不再逐项失效重扫。
 

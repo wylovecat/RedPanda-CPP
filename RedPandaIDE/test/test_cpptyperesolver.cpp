@@ -166,6 +166,30 @@ void TestCppTypeResolver::test_type_resolution_cache_respects_bindings_and_switc
 }
 
 
+void TestCppTypeResolver::test_type_resolution_cache_reuses_empty_bindings()
+{
+    StatementModel model;
+    PStatement value = StatementFactory::createClass(PStatement(), "Value", "Value");
+    model.add(value);
+    TypeInfo type;
+    type.qualifiedName = "Value";
+    type.qualifiedNameText = "Value";
+    CppTypeResolver resolver(model);
+    CppTypeResolver::EvaluationContext evaluation;
+
+    ClassInstance first = resolver.resolveInstance(type, {}, {}, &evaluation);
+    QCOMPARE(first.declaration, value);
+    int cacheCount = evaluation.resolvedTypes->count();
+    QVERIFY(cacheCount > 0);
+
+    ClassInstance second = resolver.resolveInstance(type, {}, {}, &evaluation);
+    QCOMPARE(second.declaration, value);
+    QCOMPARE(evaluation.resolvedTypes->count(), cacheCount);
+    QCOMPARE(resolver.resolve(type, {}, {}, &evaluation).declaration.lock(), value);
+    QCOMPARE(evaluation.resolvedTypes->count(), cacheCount);
+}
+
+
 void TestCppTypeResolver::test_type_resolver_resolves_multisegment_aliases()
 {
     QVector<DeclarationInfo> declarations;
@@ -2077,6 +2101,57 @@ void TestCppTypeResolver::test_type_resolver_ranks_partial_function_candidates()
     QVERIFY(memberVariadic);
     QCOMPARE(resolver.invokeFunction(
                  memberVariadic, {type("int"), type("double")}).qualifiedName, "void");
+}
+
+void TestCppTypeResolver::test_c_and_cpp_elaborated_type_lookup()
+{
+    for (ParserLanguage language : {ParserLanguage::C, ParserLanguage::CPlusPlus}) {
+        QVector<DeclarationInfo> declarations;
+        QVERIFY(parseSyntaxText(
+                    "typedef struct Node { int value; } Node, *PNode;\n"
+                    "typedef struct Node Other;", declarations));
+        StatementModel model;
+        CppParsingOptions options;
+        options.language = language;
+        CppStatementBuilder builder(model, options);
+        StatementBuildContext context;
+        context.fileName = language == ParserLanguage::C ? "/tmp/lookup.c" : "/tmp/lookup.cpp";
+        for (const DeclarationInfo &declaration : declarations)
+            builder.build(declaration, context);
+        CppTypeResolver resolver(model, nullptr, options);
+
+        PStatement nodeClass;
+        for (const std::weak_ptr<AbstractStatement> &weak : model.childrenStatements().values("Node")) {
+            PStatement statement = weak.lock();
+            if (statement && statement->kind == StatementKind::Class)
+                nodeClass = statement;
+        }
+        QVERIFY(nodeClass);
+        PStatement ordinaryNode = resolver.findStatement("Node");
+        QVERIFY(ordinaryNode);
+        QCOMPARE(ordinaryNode->kind, language == ParserLanguage::C
+                 ? StatementKind::Typedef : StatementKind::Class);
+
+        DeclarationInfo elaborated;
+        QVERIFY(parseDeclarationText("struct Node value;", elaborated));
+        QCOMPARE(resolver.resolve(elaborated.specifiers.type).declaration.lock(), nodeClass);
+        DeclarationInfo ordinary;
+        QVERIFY(parseDeclarationText("Node value;", ordinary));
+        QCOMPARE(resolver.resolve(ordinary.specifiers.type).declaration.lock(), nodeClass);
+        for (const char *declarationText : {
+                 "const struct Node constValue;",
+                 "struct Node const constValue;",
+                 "const struct Node *constPointer;"}) {
+            DeclarationInfo constElaborated;
+            QVERIFY(parseDeclarationText(declarationText, constElaborated));
+            TypeInfo resolved = resolver.resolve(constElaborated.specifiers.type);
+            QCOMPARE(resolved.declaration.lock(), nodeClass);
+            QVERIFY(resolved.qualifiers.testFlag(TypeQualifier::Const));
+        }
+        DeclarationInfo invalidElaborated;
+        QVERIFY(parseDeclarationText("struct Other value;", invalidElaborated));
+        QVERIFY(!resolver.resolve(invalidElaborated.specifiers.type).declaration.lock());
+    }
 }
 
 void TestCppTypeResolver::test_type_resolver_internal_type_and_lookup_interfaces()

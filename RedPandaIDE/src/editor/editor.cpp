@@ -2872,7 +2872,7 @@ Editor::CompletionContext Editor::completionContextAt(const QSynedit::CharPos &p
             CppTokenizer tokenizer;
             tokenizer.tokenize({statementText});
             CppTokenCursor cursor(tokenizer);
-            CppDeclarationParser parser(cursor, {mParser->compilerType(), mParser->cppVersion()});
+            CppDeclarationParser parser(cursor, mParser->parsingOptions());
             DeclarationInfo declaration;
             if (!parser.parseDeclaration(declaration))
                 continue;
@@ -3336,8 +3336,10 @@ void Editor::showCompletion(const QString& preWord,bool autoComplete, CodeComple
             return;
     }
 
-    if (completionPopupVisible()) // already in search, don't do it again
+    if (completionPopupVisible()) { // already in search, don't do it again
+        Q_ASSERT(false);
         return;
+    }
 
     QString word="";
 

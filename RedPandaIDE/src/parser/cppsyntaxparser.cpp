@@ -92,7 +92,7 @@ private:
 }
 
 CppSyntaxParser::CppSyntaxParser(
-        CppTokenCursor &cursor, const CppEvaluationOptions &options,
+        CppTokenCursor &cursor, const CppParsingOptions &options,
         AnonymousTypeNameGenerator anonymousTypeNameGenerator)
     : mCursor(cursor), mDeclarationParser(cursor, options, anonymousTypeNameGenerator),
       mRootFileName(cursor.current().fileName),
@@ -131,11 +131,24 @@ bool CppSyntaxParser::parseDeclaration(DeclarationInfo &result)
         result.specifiers.properties.setFlag(DeclSpecifierProperty::Typedef);
         mCursor.advance();
     }
+    bool classKey = mCursor.currentText() == "class" || mCursor.currentText() == "struct"
+            || mCursor.currentText() == "union";
+    bool classDefinitionOrForwardDeclaration = result.specifiers.properties.testFlag(
+                DeclSpecifierProperty::Typedef);
+    if (classKey && !classDefinitionOrForwardDeclaration) {
+        CppTokenCursor::Checkpoint classStart = mCursor.checkpoint();
+        mCursor.advance();
+        mDeclarationParser.parseQualifiedNameText();
+        bool finalSpecifier = mCursor.consume("final");
+        classDefinitionOrForwardDeclaration = mCursor.currentText() == "{"
+                || mCursor.currentText() == ":"
+                || (!finalSpecifier && mCursor.currentText() == ";");
+        mCursor.restore(classStart);
+    }
     bool success = false;
     if (mCursor.currentText() == "namespace")
         success = parseNamespace(result);
-    else if (mCursor.currentText() == "class" || mCursor.currentText() == "struct"
-            || mCursor.currentText() == "union")
+    else if (classKey && classDefinitionOrForwardDeclaration)
         success = parseClass(result);
     else if (mCursor.currentText() == "enum")
         success = parseEnum(result);
@@ -185,8 +198,14 @@ bool CppSyntaxParser::parseClass(DeclarationInfo &result)
     if (mCursor.consume(";"))
         return true;
     SourcePosition bodyStart = mCursor.current().position;
-    if (mCursor.currentText() != "{")
-        return false;
+    if (mCursor.currentText() != "{") {
+        if (!result.specifiers.properties.testFlag(DeclSpecifierProperty::Typedef)
+                || !parseTrailingDeclarators(result)) {
+            return false;
+        }
+        mCursor.consume(";");
+        return true;
+    }
     int closeIndex = matchedScopeClose(mCursor);
     mCursor.advance();
 
@@ -249,20 +268,27 @@ bool CppSyntaxParser::parseClass(DeclarationInfo &result)
             ? mCursor.current().position : mCursor.peek(-1).position;
     result.bodyRange = SourceRange{bodyStart, bodyEnd};
     mCursor.consume("}");
-    while (!mCursor.atEnd() && mCursor.currentText() != ";"
-            && mCursor.currentText() != "}") {
-        DeclaratorInfo trailing;
-        if (!mDeclarationParser.parseDeclarator(trailing)) {
-            mDeclarationParser.setCurrentClassName(previousClassName);
-            return false;
-        }
-        result.declarators.append(trailing);
-        if (!mCursor.consume(","))
-            break;
+    if (!parseTrailingDeclarators(result)) {
+        mDeclarationParser.setCurrentClassName(previousClassName);
+        return false;
     }
     nameAnonymousType(result);
     mDeclarationParser.setCurrentClassName(previousClassName);
     mCursor.consume(";");
+    return true;
+}
+
+bool CppSyntaxParser::parseTrailingDeclarators(DeclarationInfo &result)
+{
+    while (!mCursor.atEnd() && mCursor.currentText() != ";"
+           && mCursor.currentText() != "}") {
+        DeclaratorInfo trailing;
+        if (!mDeclarationParser.parseDeclarator(trailing))
+            return false;
+        result.declarators.append(trailing);
+        if (!mCursor.consume(","))
+            break;
+    }
     return true;
 }
 
@@ -350,8 +376,15 @@ bool CppSyntaxParser::parseEnum(DeclarationInfo &result)
     if (mCursor.consume(";"))
         return true;
     SourcePosition bodyStart = mCursor.current().position;
-    if (!mCursor.consume("{"))
-        return false;
+    if (mCursor.currentText() != "{") {
+        if (!result.specifiers.properties.testFlag(DeclSpecifierProperty::Typedef)
+                || !parseTrailingDeclarators(result)) {
+            return false;
+        }
+        mCursor.consume(";");
+        return true;
+    }
+    mCursor.advance();
 
     while (!mCursor.atEnd() && mCursor.currentText() != "}") {
         EnumeratorInfo enumerator;
@@ -371,15 +404,8 @@ bool CppSyntaxParser::parseEnum(DeclarationInfo &result)
             ? mCursor.current().position : mCursor.peek(-1).position;
     result.bodyRange = SourceRange{bodyStart, bodyEnd};
     mCursor.consume("}");
-    while (!mCursor.atEnd() && mCursor.currentText() != ";"
-            && mCursor.currentText() != "}") {
-        DeclaratorInfo trailing;
-        if (!mDeclarationParser.parseDeclarator(trailing))
-            return false;
-        result.declarators.append(trailing);
-        if (!mCursor.consume(","))
-            break;
-    }
+    if (!parseTrailingDeclarators(result))
+        return false;
     nameAnonymousType(result);
     mCursor.consume(";");
     return true;
