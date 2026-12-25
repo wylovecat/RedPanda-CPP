@@ -175,6 +175,7 @@ bool CppSyntaxParser::parseDeclaration(DeclarationInfo &result)
 
 bool CppSyntaxParser::parseClass(DeclarationInfo &result)
 {
+    result.typeStart = mCursor.current().position;
     QString keyword = mCursor.currentText();
     mCursor.advance();
     result.kind = DeclarationKind::Class;
@@ -280,16 +281,9 @@ bool CppSyntaxParser::parseClass(DeclarationInfo &result)
 
 bool CppSyntaxParser::parseTrailingDeclarators(DeclarationInfo &result)
 {
-    while (!mCursor.atEnd() && mCursor.currentText() != ";"
-           && mCursor.currentText() != "}") {
-        DeclaratorInfo trailing;
-        if (!mDeclarationParser.parseDeclarator(trailing))
-            return false;
-        result.declarators.append(trailing);
-        if (!mCursor.consume(","))
-            break;
-    }
-    return true;
+    if (mCursor.atEnd() || mCursor.currentText() == ";" || mCursor.currentText() == "}")
+        return true;
+    return mDeclarationParser.parseInitDeclaratorList(result);
 }
 
 void CppSyntaxParser::nameAnonymousType(DeclarationInfo &declaration)
@@ -361,6 +355,7 @@ bool CppSyntaxParser::parseNamespace(DeclarationInfo &result)
 
 bool CppSyntaxParser::parseEnum(DeclarationInfo &result)
 {
+    result.typeStart = mCursor.current().position;
     result.kind = DeclarationKind::Enum;
     mCursor.advance();
     if (mCursor.currentText() == "class" || mCursor.currentText() == "struct") {

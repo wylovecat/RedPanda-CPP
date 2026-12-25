@@ -58,6 +58,7 @@ private slots:
     void test_code_completion_macros();
     void test_code_completion_normal_includes_macros();
     void test_code_completion_keywords_only();
+    void test_code_completion_skips_snippets_without_prefix();
     void test_code_completion_operator_overloads_are_excluded();
     void test_class_browser_reopened_namespace_single_node();
     void test_class_browser_current_file_limits_reopened_namespace();
@@ -70,6 +71,8 @@ private slots:
     void test_class_browser_does_not_own_parser();
     void test_class_browser_anonymous_typedef_type();
     void test_class_browser_anonymous_type_sorting();
+    void test_class_browser_sort_key_priority();
+    void test_class_browser_sort_uses_current_file_positions();
     void test_class_browser_macros_sort_first();
     void test_anonymous_type_lookup_completion_and_eval();
     void test_elaborated_struct_member_completion();
