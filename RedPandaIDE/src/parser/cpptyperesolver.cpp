@@ -17,7 +17,9 @@
 #include "cpptyperesolver.h"
 #include "cppdeclarationparser.h"
 #include "cpptokencursor.h"
+#include "preprocessedtoken.h"
 #include "cppexpressionevaluator.h"
+#include <qsynedit/cppidentifier.h>
 
 #include <QDebug>
 #include <QElapsedTimer>
@@ -174,7 +176,7 @@ QString substituteIdentifier(QString text, const QString &name, const QString &r
     for (int i = tokenizer.tokenCount() - 1; i >= 0; --i) {
         const auto &token = tokenizer[i];
         if (token.kind == CppTokenizer::TokenKind::Identifier && token.text == name)
-            text.replace(token.position.ch, name.size(), replacement);
+            text.replace(token.position.column, name.size(), replacement);
     }
     return text;
 }
@@ -586,8 +588,8 @@ struct ResolutionGuard {
 void appendConstraintToken(QString &target, const QString &text)
 {
     if (!target.isEmpty() && !text.isEmpty()
-            && (target.back().isLetterOrNumber() || target.back() == '_')
-            && (text.front().isLetterOrNumber() || text.front() == '_')) {
+            && isCppIdPartChar(target.back())
+            && isCppIdPartChar(text.front())) {
         target += ' ';
     }
     target += text;
@@ -675,8 +677,8 @@ private:
             const QString &text = token.text;
             if (angleLevel == 0 && (text == ")" || text == "&&" || text == "||"))
                 break;
-            if (token.matchIndex > mIndex) {
-                int end = qMin(token.matchIndex, mTokenizer.tokenCount() - 1);
+            if (token.matchingBracketIndex > mIndex) {
+                int end = qMin(token.matchingBracketIndex, mTokenizer.tokenCount() - 1);
                 while (mIndex <= end) {
                     appendConstraintToken(atom, mTokenizer[mIndex].text);
                     ++mIndex;
@@ -1244,8 +1246,8 @@ ConstraintSatisfaction CppTypeResolver::evaluateConstructibleExpression(
     int angleLevel = 0;
     const auto &tokens = tokenizer.tokens();
     for (int i = 0; i < tokens.count(); ++i) {
-        if (tokens[i].matchIndex > i) {
-            i = tokens[i].matchIndex;
+        if (tokens[i].matchingBracketIndex > i) {
+            i = tokens[i].matchingBracketIndex;
             continue;
         }
         if (tokens[i].text == "<") {
@@ -1258,8 +1260,8 @@ ConstraintSatisfaction CppTypeResolver::evaluateConstructibleExpression(
         }
         if (tokens[i].text != "," || angleLevel != 0)
             continue;
-        parts.append(argumentsText.mid(partStart, tokens[i].position.ch - partStart));
-        partStart = tokens[i].position.ch + 1;
+        parts.append(argumentsText.mid(partStart, tokens[i].position.column - partStart));
+        partStart = tokens[i].position.column + 1;
     }
     parts.append(argumentsText.mid(partStart));
     if (parts.isEmpty())
@@ -2817,8 +2819,8 @@ bool CppTypeResolver::parseTypeNameSegments(const QString &text,
 
     auto appendText = [](QString &target, const QString &part) {
         if (!target.isEmpty() && !part.isEmpty()
-                && (target.back().isLetterOrNumber() || target.back() == '_')
-                && (part.front().isLetterOrNumber() || part.front() == '_')) {
+                && isCppIdPartChar(target.back())
+                && isCppIdPartChar(part.front())) {
             target += ' ';
         }
         target += part;
@@ -2861,8 +2863,8 @@ bool CppTypeResolver::parseTypeNameSegments(const QString &text,
                 appendText(segment.name, word);
         }
         if (segment.name == "decltype" && index < tokens.count()
-                && tokens[index].text == "(" && tokens[index].matchIndex > index) {
-            int close = tokens[index].matchIndex;
+                && tokens[index].text == "(" && tokens[index].matchingBracketIndex > index) {
+            int close = tokens[index].matchingBracketIndex;
             for (; index <= close && index < tokens.count(); ++index)
                 appendText(segment.name, tokens[index].text);
         }
@@ -2880,8 +2882,8 @@ bool CppTypeResolver::parseTypeNameSegments(const QString &text,
             bool closed = false;
             while (index < tokens.count()) {
                 const QString &part = tokens[index].text;
-                if (tokens[index].matchIndex > index && part != "<") {
-                    int close = tokens[index].matchIndex;
+                if (tokens[index].matchingBracketIndex > index && part != "<") {
+                    int close = tokens[index].matchingBracketIndex;
                     for (; index <= close && index < tokens.count(); ++index)
                         appendText(argumentText, tokens[index].text);
                     continue;
@@ -2988,8 +2990,8 @@ TypeInfo CppTypeResolver::parseTypeText(const QString &text, EvaluationContext &
     if (cached != evaluation.parsedTypeTexts->constEnd())
         return cached.value();
     bool simpleNameCandidate = !text.isEmpty()
-            && (text.front().isLetter() || text.front() == '_' || text.front() == ':')
-            && (text.back().isLetterOrNumber() || text.back() == '_' || text.back() == '>')
+            && (isCppIdStartChar(text.front()) || text.front() == ':')
+            && (isCppIdPartChar(text.back()) || text.back() == '>')
             && text != "false" && text != "true" && text != "nullptr";
     if (simpleNameCandidate) {
         QVector<TypeNameSegment> segments;
@@ -3023,12 +3025,13 @@ TypeInfo CppTypeResolver::parseTypeText(const QString &text, EvaluationContext &
     traceTokenizeOrigin("parseTypeText");
     CppTokenizer tokenizer;
     tokenizer.tokenize({text});
-    CppTokenCursor cursor(tokenizer);
+    QVector<PreprocessedToken> tokenViews = toTokenList(tokenizer.tokens());
+    TokenCursor cursor(tokenViews);
     CppDeclarationParser parser(cursor);
     DeclSpecifierInfo specifiers;
     if (!parser.parseDeclSpecifierSeq(specifiers))
         return {};
-    if (cursor.currentText() == "(") {
+    if (cursor.currentText() == QLatin1String("(")) {
         TypeDerivation function;
         if (parser.parseFunctionSuffix(function) && cursor.atEnd()) {
             specifiers.type.derivations.append(function);
@@ -4203,15 +4206,15 @@ QString CppTypeResolver::evaluateConstantValue(
     CppTokenizer tokenizer;
     tokenizer.tokenize({expression});
     if (tokenizer.tokenCount() >= 2 && tokenizer[0].text == "("
-            && tokenizer[0].matchIndex == tokenizer.tokenCount() - 1) {
+            && tokenizer[0].matchingBracketIndex == tokenizer.tokenCount() - 1) {
         expression = expression.mid(1, expression.size() - 2).trimmed();
         tokenizer.tokenize({expression});
     }
     int angleLevel = 0;
     for (int i = 0; i < tokenizer.tokenCount(); ++i) {
         const CppTokenizer::Token &token = tokenizer[i];
-        if (token.matchIndex > i) {
-            i = token.matchIndex;
+        if (token.matchingBracketIndex > i) {
+            i = token.matchingBracketIndex;
             continue;
         }
         if (token.text == "<") {
@@ -4326,8 +4329,8 @@ QString CppTypeResolver::evaluateConstantValue(
         int angleLevel = 0;
         const auto &tokens = argumentsTokenizer.tokens();
         for (int i = 0; i < tokens.count(); ++i) {
-            if (tokens[i].matchIndex > i) {
-                i = tokens[i].matchIndex;
+            if (tokens[i].matchingBracketIndex > i) {
+                i = tokens[i].matchingBracketIndex;
                 continue;
             }
             if (tokens[i].text == "<") {
@@ -4340,8 +4343,8 @@ QString CppTypeResolver::evaluateConstantValue(
             }
             if (tokens[i].text != "," || angleLevel != 0)
                 continue;
-            argumentParts.append(argumentsText.mid(partStart, tokens[i].position.ch - partStart));
-            partStart = tokens[i].position.ch + 1;
+            argumentParts.append(argumentsText.mid(partStart, tokens[i].position.column - partStart));
+            partStart = tokens[i].position.column + 1;
         }
         argumentParts.append(argumentsText.mid(partStart));
         TypeInfo firstArgument;

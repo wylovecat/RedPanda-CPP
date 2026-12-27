@@ -19,6 +19,7 @@
 #include <limits>
 #include <QDebug>
 #include <QElapsedTimer>
+#include <qsynedit/cppidentifier.h>
 #include "cppdeclarationparser.h"
 
 namespace {
@@ -138,7 +139,7 @@ QString replaceIdentifiers(const QString &text, const QHash<QString, QString> &r
     tokenizer.tokenize({text});
     QString result;
     auto identifierPart = [](QChar ch) {
-        return ch.isLetterOrNumber() || ch == '_' || ch == '@';
+        return isCppIdPartChar(ch) || ch == '@';
     };
     for (const CppTokenizer::Token &token : tokenizer.tokens()) {
         QString tokenText = token.text;
@@ -378,8 +379,17 @@ qlonglong evaluateIntegerConstant(const QString &text, const QHash<QString, qlon
 }
 }
 
-CppStatementBuilder::CppStatementBuilder(StatementModel &model, const CppParsingOptions &options)
-    : mModel(model), mOptions(options),
+CppStatementBuilder::CppStatementBuilder(StatementModel &model, const CppTokenizer &tokenizer,
+                                         const CppParsingOptions &options)
+    : mModel(model), mTokenizer(&tokenizer), mOptions(options),
+      mTypeResolver(model, nullptr, options), mTypeOperations(mTypeResolver),
+      mExpressionEvaluator(model, mTypeResolver, mTypeOperations)
+{
+}
+
+CppStatementBuilder::CppStatementBuilder(StatementModel &model, const QVector<PreprocessedToken> &tokens,
+                                         const CppParsingOptions &options)
+    : mModel(model), mSessionTokens(&tokens), mOptions(options),
       mTypeResolver(model, nullptr, options), mTypeOperations(mTypeResolver),
       mExpressionEvaluator(model, mTypeResolver, mTypeOperations)
 {
@@ -990,26 +1000,41 @@ PStatement CppStatementBuilder::createStatement(const DeclarationInfo &declarati
             && !declaration.structuredBinding
             && (kind == StatementKind::Variable || kind == StatementKind::GlobalVariable
                 || kind == StatementKind::LocalVariable)) {
-        QString expression = declaration.rangeExpression.isEmpty()
-                ? declarator.initializerText : declaration.rangeExpression;
-        if (declaration.rangeExpression.isEmpty()
-                && !declarator.initializerEvaluationText.isEmpty())
-            expression = declarator.initializerEvaluationText;
-        if (!expression.isEmpty()) {
+        bool rangeFor = declaration.rangeExpressionTokens.isValid();
+        TokenRange expressionTokens = rangeFor
+                ? declaration.rangeExpressionTokens : declarator.initializerTokens;
+        if (expressionTokens.isValid() && expressionTokens.start < expressionTokens.end) {
             StatementBuilderProfileScope autoProfileScope(statementBuilderProfile.autoTypeNs);
-            CppTokenizer tokenizer;
-            tokenizer.tokenize(expression.split('\n'));
-            tokenizer.relocateTokens(context.fileName, declaration.rangeExpression.isEmpty()
-                                     ? declarator.initializerPosition : declaration.rangeExpressionPosition);
             PStatement evaluationContext = context.parentScope;
-            if (!declaration.rangeExpression.isEmpty() && evaluationContext)
+            if (rangeFor && evaluationContext)
                 evaluationContext = evaluationContext->parentScope.lock();
             CppTypeResolver::EvaluationContext evaluation;
-            EvalResult evaluated = mExpressionEvaluator.evaluate(tokenizer, evaluationContext,
-                                                                 &evaluation);
+            EvalResult evaluated;
+            if (mSessionTokens) {
+                const int sliceStart = expressionTokens.start;
+                const int sliceEnd = qMin(expressionTokens.end, mSessionTokens->size());
+                CppTokenizer::TokenList slice;
+                slice.reserve(qMax(0, sliceEnd - sliceStart));
+                for (int i = sliceStart; i < sliceEnd; ++i) {
+                    const PreprocessedToken &u = mSessionTokens->at(i);
+                    CppTokenizer::Token t;
+                    t.kind = u.kind;
+                    t.text = u.text.toString();
+                    t.position = u.position;
+                    t.fileName = u.fileName;
+                    t.matchingBracketIndex = (u.matchingBracketIndex >= sliceStart && u.matchingBracketIndex < sliceEnd)
+                            ? (u.matchingBracketIndex - sliceStart) : -1;
+                    slice.append(std::move(t));
+                }
+                evaluated = mExpressionEvaluator.evaluate(slice, {0, slice.size()},
+                                                          evaluationContext, &evaluation);
+            } else {
+                evaluated = mExpressionEvaluator.evaluate(*mTokenizer, expressionTokens,
+                                                          evaluationContext, &evaluation);
+            }
             if (evaluated.isValid()) {
                 TypeInfo initializerType = evaluated.type;
-                if (!declaration.rangeExpression.isEmpty()) {
+                if (rangeFor) {
                     bool reference = !declarator.derivations.isEmpty()
                             && (declarator.derivations.first().kind == TypeDerivationKind::LvalueReference
                                 || declarator.derivations.first().kind == TypeDerivationKind::RvalueReference);

@@ -95,14 +95,14 @@ enum class ExpressionEvaluationMode {
 
 struct SourcePosition {
     int line = -1;
-    int ch = -1;
+    int column = -1;
 
-    bool isValid() const { return line >= 0 && ch >= 0; }
+    bool isValid() const { return line >= 0 && column >= 0; }
     bool operator==(const SourcePosition &other) const {
-        return line == other.line && ch == other.ch;
+        return line == other.line && column == other.column;
     }
     bool operator<(const SourcePosition &other) const {
-        return line < other.line || (line == other.line && ch < other.ch);
+        return line < other.line || (line == other.line && column < other.column);
     }
     bool operator<=(const SourcePosition &other) const {
         return *this < other || *this == other;
@@ -240,6 +240,13 @@ enum class DeclaratorDefinitionKind {
     Deleted
 };
 
+struct TokenRange {
+    int start = -1;
+    int end = -1;
+
+    bool isValid() const { return start >= 0 && end >= start; }
+};
+
 struct DeclaratorInfo {
     QString name;
     QString qualifier;
@@ -249,7 +256,7 @@ struct DeclaratorInfo {
     SourcePosition namePosition;
     QVector<TypeDerivation> derivations;
     QString initializerText;
-    QString initializerEvaluationText;
+    TokenRange initializerTokens;
     SourcePosition initializerPosition;
     QVector<std::shared_ptr<LambdaInfo>> lambdas;
     DeclaratorDefinitionKind definitionKind = DeclaratorDefinitionKind::None;
@@ -368,6 +375,7 @@ struct DeclarationInfo {
     bool structuredBinding = false;
     bool enumScoped = false;
     QString rangeExpression;
+    TokenRange rangeExpressionTokens;
     SourcePosition rangeExpressionPosition;
     QStringList baseClasses;
     QVector<EnumeratorInfo> enumerators;

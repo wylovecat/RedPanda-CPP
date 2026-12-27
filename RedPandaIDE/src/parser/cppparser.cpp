@@ -109,38 +109,33 @@ void CppParser::internalParse(const QString &fileName)
 {
     if (fileName.isEmpty() || shouldStopParsing())
         return;
+#ifdef REDPANDA_PARSER_TEST
+    mPreprocessSessionForTest.reset();
+#endif
     QElapsedTimer timer;
     timer.start();
     // 第一参数是"是否读入并展开系统头文件"：省内存开关打开时跳过，
     // 一个 bits/stdc++.h 会递归拉进 330 多个头，实测约占 100 MB。
     mPreprocessor->setScanOptions(!mSkipSystemHeaderParsing, true);
-    CppPreprocessor::Session session;
-    mPreprocessor->preprocess(session, fileName);
+    std::shared_ptr<CppPreprocessor::Session> sessionHolder = std::make_shared<CppPreprocessor::Session>();
+    CppPreprocessor::Session &session = *sessionHolder;
+    if (!mPreprocessor->preprocess(session, fileName) || shouldStopParsing())
+        return;
     qint64 preprocessMs = timer.restart();
-    if (shouldStopParsing())
-        return;
 
-    CppTokenizer tokenizer;
-    tokenizer.setStopRequestedHandler([this] { return shouldStopParsing(); });
-    tokenizer.tokenize(session.result);
-    qint64 tokenizeMs = timer.restart();
-    if (shouldStopParsing())
-        return;
-
-    for (const QString &file : outsideBoundaryFiles(fileName))
-        removeStatementsInFile(file, session.previousFileInfos);
+    cleanStatementsForBatch(fileName, session.baselineFileInfos,
+                            session.processedFiles, session.replayedFiles);
 
 #ifdef REDPANDA_PARSER_TEST
-    mPreprocessedForTest = session.result;
-    mTokenizerTokensForTest = tokenizer.tokens();
+    mPreprocessSessionForTest = sessionHolder;
 #endif
-    CppTokenCursor cursor(tokenizer);
-    CppStatementBuilder builder(*mStatementList,
-                                doParsingOptions());
+    TokenCursor cursor(session.tokens);
+    CppStatementBuilder builder(*mStatementList, session.tokens, doParsingOptions());
     const QHash<QString, QStringList> &ancestors = session.boundaryAncestors;
-    collectPreprocessorStatements(tokenizer, ancestors);
-    qint64 parseDeclarationsMs = 0;
-    qint64 buildStatementsMs = 0;
+    collectPreprocessorStatements(session.tokens, ancestors);
+    const qint64 tokenizeMs = 0;
+    qint64 parseDeclarationsNs = 0;
+    qint64 buildStatementsNs = 0;
     QElapsedTimer stepTimer;
     QHash<QString, qint64> declarationFileTimes;
     QElapsedTimer declarationFileTimer;
@@ -151,7 +146,7 @@ void CppParser::internalParse(const QString &fileName)
     while (!cursor.atEnd()) {
         if (shouldStopParsing())
             return;
-        const CppTokenizer::Token &token = cursor.current();
+        const PreprocessedToken &token = cursor.current();
         if (token.kind == CppTokenizer::TokenKind::FileBoundary) {
             declarationFileTimes[currentFile] += declarationFileTimer.restart();
             currentFile = token.fileName;
@@ -171,7 +166,7 @@ void CppParser::internalParse(const QString &fileName)
         });
         stepTimer.start();
         if (parser.parseDeclaration(declaration)) {
-            parseDeclarationsMs += stepTimer.restart();
+            parseDeclarationsNs += stepTimer.nsecsElapsed();
             if (shouldStopParsing())
                 return;
             StatementBuildContext context;
@@ -183,7 +178,7 @@ void CppParser::internalParse(const QString &fileName)
                     || ::isSystemHeaderFile(context.fileName, mPreprocessor->includePaths());
             stepTimer.start();
             builder.build(declaration, context);
-            buildStatementsMs += stepTimer.restart();
+            buildStatementsNs += stepTimer.nsecsElapsed();
             continue;
         }
         cursor.advance();
@@ -200,19 +195,19 @@ void CppParser::internalParse(const QString &fileName)
     qWarning() << "PARSE_TIMING" << fileName
                << "preprocess" << preprocessMs
                << "tokenize" << tokenizeMs
-               << "parseDeclarations" << parseDeclarationsMs
-               << "buildStatements" << buildStatementsMs
+               << "parseDeclarations" << parseDeclarationsNs / 1000000.0
+               << "buildStatements" << buildStatementsNs / 1000000.0
                << "declarations" << timer.restart();
 }
 
 void CppParser::collectPreprocessorStatements(
-        const CppTokenizer &tokenizer,
+        const QVector<PreprocessedToken> &tokens,
         const QHash<QString, QStringList> &boundaryAncestors)
 {
     QHash<QString, int> occurrences;
     QString currentFile;
     QString currentAncestor;
-    for (const CppTokenizer::Token &token : tokenizer.tokens()) {
+    for (const PreprocessedToken &token : tokens) {
         if (shouldStopParsing())
             return;
         if (token.kind == CppTokenizer::TokenKind::FileBoundary) {
@@ -223,11 +218,11 @@ void CppParser::collectPreprocessorStatements(
             continue;
         }
         if (token.kind != CppTokenizer::TokenKind::Preprocessor
-                || !token.text.startsWith("#define ")) {
+                || !token.text.startsWith(QLatin1String("#define "))) {
             continue;
         }
         QString name, args, value;
-        mPreprocessor->getDefineParts(token.text.mid(7).trimmed(), name, args, value);
+        mPreprocessor->splitDefineLine(token.text.mid(7).trimmed().toString(), name, args, value);
         if (name.isEmpty())
             continue;
         auto statement = StatementFactory::createPreprocessor(PStatement(), name, name);
@@ -236,8 +231,8 @@ void CppParser::collectPreprocessorStatements(
         statement->definition = StatementOccurrence{
             currentFile,
             SourceRange{token.position,
-                        SourcePosition{token.position.ch + token.text.length() - 1,
-                                       token.position.line}},
+                        SourcePosition{token.position.line,
+                                       token.position.column + token.text.length() - 1}},
             currentAncestor, {}};
         setStatementHasDefinition(statement, true);
         statement->properties.setFlag(StatementProperty::InProject,
@@ -260,19 +255,19 @@ void CppParser::clearAnalysisResults()
     mActiveContextFilename.clear();
     internalParseHardDefines();
 #ifdef REDPANDA_PARSER_TEST
-    mPreprocessedForTest.clear();
-    mTokenizerTokensForTest.clear();
+    mPreprocessSessionForTest.reset();
 #endif
 }
 
 void CppParser::removeStatementsInFile(
         const QString &fileName,
-        const QHash<QString, PParsedFileInfo> &previousFileInfos)
+        const QHash<QString, PParsedFileInfo> &baselineFileInfos,
+        const QSet<QString> *preservedFiles)
 {
     if (fileName.isEmpty())
         return;
     QSet<QString> candidateFiles{fileName};
-    PParsedFileInfo rootInfo = previousFileInfos.value(fileName);
+    PParsedFileInfo rootInfo = baselineFileInfos.value(fileName);
     if (!rootInfo)
         rootInfo = mPreprocessor->findFileInfo(fileName);
     if (rootInfo)
@@ -280,7 +275,7 @@ void CppParser::removeStatementsInFile(
     QSet<const AbstractStatement *> processed;
     QVector<PStatement> affected;
     for (const QString &candidateFile : candidateFiles) {
-        PParsedFileInfo candidateInfo = previousFileInfos.value(candidateFile);
+        PParsedFileInfo candidateInfo = baselineFileInfos.value(candidateFile);
         if (!candidateInfo)
             candidateInfo = mPreprocessor->findFileInfo(candidateFile);
         if (!candidateInfo)
@@ -296,8 +291,11 @@ void CppParser::removeStatementsInFile(
             affected.append(statement);
             bool definitionMatches = statementHasDefinition(statement)
                     && (statement->definition.fileName == fileName
-                        || statement->definition.boundaryAncestor == fileName);
+                        || statement->definition.boundaryAncestor == fileName)
+                    && (!preservedFiles || !preservedFiles->contains(statement->definition.fileName));
             for (const StatementOccurrence &occurrence : statement->declarations) {
+                if (preservedFiles && preservedFiles->contains(occurrence.fileName))
+                    continue;
                 QString owner = occurrence.boundaryAncestor.isEmpty()
                         ? occurrence.fileName : occurrence.boundaryAncestor;
                 if (occurrence.fileName != fileName && owner != fileName)
@@ -307,7 +305,7 @@ void CppParser::removeStatementsInFile(
                     fileInfo->removeStatement(statement);
             }
             if (statement->kind == StatementKind::Namespace) {
-                mStatementList->removeNamespaceDeclarations(statement, fileName);
+                mStatementList->removeNamespaceDeclarations(statement, fileName, preservedFiles);
                 continue;
             }
 
@@ -319,7 +317,7 @@ void CppParser::removeStatementsInFile(
                 statement->definition = StatementOccurrence{};
                 setStatementHasDefinition(statement, false);
             }
-            mStatementList->removeDeclarations(statement, fileName);
+            mStatementList->removeDeclarations(statement, fileName, preservedFiles);
         }
     }
     auto depth = [](PStatement statement) {
@@ -343,8 +341,50 @@ void CppParser::removeStatementsInFile(
     }
 }
 
+void CppParser::cleanStatementsForBatch(
+        const QString &fileName,
+        const QHash<QString, PParsedFileInfo> &baselineFileInfos,
+        const QSet<QString> &processedFiles,
+        const QSet<QString> &replayedFiles)
+{
+    QHash<QString, PParsedFileInfo> merged = baselineFileInfos;
+    for (auto it = mDeferredFileInfoSnapshots.constBegin();
+         it != mDeferredFileInfoSnapshots.constEnd(); ++it) {
+        if (it.value())
+            merged.insert(it.key(), it.value());
+    }
+    QSet<QString> candidates = mDeferredInvalidationFiles;
+    candidates += outsideBoundaryFiles(fileName);
+    candidates += processedFiles;
+    for (const QString &oldFile : merged.keys()) {
+        if (processedFiles.contains(oldFile) || replayedFiles.contains(oldFile))
+            continue;
+        if (mProjectFiles.contains(oldFile)
+                || !::isSystemHeaderFile(oldFile, mPreprocessor->includePaths()))
+            candidates.insert(oldFile);
+    }
+    for (const QString &file : candidates) {
+        if (replayedFiles.contains(file))
+            continue;
+        removeStatementsInFile(file, merged, &replayedFiles);
+    }
+    mDeferredInvalidationFiles.clear();
+    mDeferredFileInfoSnapshots.clear();
+}
+
 void CppParser::invalidateSingleFile(const QString &fileName)
 {
+    if (mDeferStatementInvalidation) {
+        mDeferredInvalidationFiles.insert(fileName);
+        if (!mDeferredFileInfoSnapshots.contains(fileName)) {
+            PParsedFileInfo info = mPreprocessor->findFileInfo(fileName);
+            if (info)
+                mDeferredFileInfoSnapshots.insert(fileName, info);
+        }
+        mPreprocessor->removeFileInfo(fileName);
+        mPreprocessor->removeReplayRecord(fileName);
+        return;
+    }
     removeStatementsInFile(fileName);
     mPreprocessor->removeFileInfo(fileName);
     mPreprocessor->removeReplayRecord(fileName);
@@ -465,6 +505,14 @@ bool CppParser::parseFile(const QString &fileName, const QString &contextFilenam
             && analysisResultValid(fileName) && analysisResultValid(contextFilename))
         return false;
 
+    mDeferStatementInvalidation = true;
+    mDeferredInvalidationFiles.clear();
+    mDeferredFileInfoSnapshots.clear();
+    auto resetDefer = finally([this] {
+        mDeferStatementInvalidation = false;
+        mDeferredInvalidationFiles.clear();
+        mDeferredFileInfoSnapshots.clear();
+    });
     invalidateOutsideBoundaryFiles(fileName);
     invalidateOutsideBoundaryFiles(contextFilename);
     session.filesToScanCount = 2;
@@ -973,13 +1021,13 @@ QString CppParser::getHeaderFileName(const QString &relativeTo, const QString &h
     return ::getHeaderFilename(relativeTo, headerName, includes);
 }
 
-bool CppParser::isLineVisible(const QString &fileName, int line) const
+bool CppParser::isLineInActiveBranch(const QString &fileName, int line) const
 {
     QMutexLocker locker(&mMutex);
     if (mParsing)
         return true;
     PParsedFileInfo info = mPreprocessor->findFileInfo(fileName);
-    return !info || info->isLineVisible(line);
+    return !info || info->isLineInActiveBranch(line);
 }
 
 bool CppParser::isIncludeLine(const QString &line) const
@@ -1590,7 +1638,8 @@ TypeInfo CppParser::parseTypeInfo(const QString &text) const
         return {};
     CppTokenizer tokenizer;
     tokenizer.tokenize({text + " __value;"});
-    CppTokenCursor cursor(tokenizer);
+    QVector<PreprocessedToken> tokenViews = toTokenList(tokenizer.tokens());
+    TokenCursor cursor(tokenViews);
     CppDeclarationParser parser(cursor);
     DeclarationInfo declaration;
     if (!parser.parseSimpleDeclaration(declaration) || declaration.declarators.isEmpty())

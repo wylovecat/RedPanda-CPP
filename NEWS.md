@@ -1,5 +1,15 @@
 Red Panda C++ Version 4.0
 
+  - fix: Check system header include-directory membership with path separator boundaries.
+  - fix: Normalize include directory paths when added so include_next and system header checks match them consistently.
+  - fix: Collapse whitespace to a single space when stringizing macro arguments.
+  - fix: Reject macro definitions with ## at either end of the replacement body while keeping previous definitions.
+  - fix: Keep preprocessor directives on one logical line across multiline block comments as required by C/C++ phase 3.
+  - enhancement: Reuse each function-like macro argument's pre-expansion within a single invocation.
+  - fix: Preserve macro arguments adjacent to either side of ## before token pasting.
+  - fix: Report the correct end line and column for preprocessor define statement ranges.
+  - enhancement: Reduce preprocessing overhead by deferring token materialization until the first macro in ordinary source lines.
+  - fix: Support dollar and Unicode XID characters in C/C++ identifiers across parsing, highlighting, and symbol renaming.
   - fix: Exclude insertion-only snippets without prefixes from completion candidates.
   - fix: Avoid reparsing and rebuilding the class browser during same-file navigation.
   - fix: Make class-browser sorting deterministic, prioritize anonymous types in alphabetical mode, and compare source positions only within the current file.

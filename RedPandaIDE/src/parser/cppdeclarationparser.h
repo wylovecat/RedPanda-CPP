@@ -19,7 +19,7 @@
 
 #include <QSet>
 #include <functional>
-#include "cpptokencursor.h"
+#include "preprocessedtoken.h"
 #include "cpptypes.h"
 
 using SyntheticNameGenerator = std::function<QString()>;
@@ -40,7 +40,7 @@ struct LambdaInfo {
 class CppDeclarationParser
 {
 public:
-    explicit CppDeclarationParser(CppTokenCursor &cursor,
+    explicit CppDeclarationParser(TokenCursor &cursor,
                                   const CppParsingOptions &options = {},
                                   SyntheticNameGenerator syntheticNameGenerator = {});
 
@@ -48,14 +48,14 @@ public:
     bool parseSimpleDeclaration(DeclarationInfo &result);
     void parseExpression(DeclarationInfo &result, const QSet<QString> &delimiters);
     bool parseTemplatePrefix(DeclarationInfo &result);
-    bool parseDeclSpecifierSeq(DeclSpecifierInfo &result);
+    bool parseDeclSpecifierSeq(DeclSpecifierInfo &result, bool allowConstructor = false);
     bool parseDeclarator(DeclaratorInfo &result);
     bool parseInitDeclaratorList(DeclarationInfo &result);
     bool parseFunctionSuffix(TypeDerivation &function);
     bool parseParameter(ParameterInfo &result);
     bool parseTemplateArguments(TypeInfo &result);
-    bool parseTemplatePattern(DeclaratorInfo &result, const CppTokenCursor::Checkpoint &nameStart,
-                              const CppTokenCursor::Checkpoint &nameEnd);
+    bool parseTemplatePattern(DeclaratorInfo &result, const TokenCursor::Checkpoint &nameStart,
+                              const TokenCursor::Checkpoint &nameEnd);
     QString parseQualifiedNameText();
     void setCurrentClassName(const QString &className);
     QString currentClassName() const { return mClassName; }
@@ -71,26 +71,23 @@ private:
     QString parseOperatorName();
     QString readBalancedToken(const QString &opening, const QString &closing,
                               bool useSourceText = false, bool requireNormalized = false);
-    QString readSourceText(const CppTokenizer::Token &startToken,
-                           const CppTokenizer::Token &endToken) const;
-    QString readConsumedText(const CppTokenCursor::Checkpoint &start);
-    QString normalizeParameterText(const CppTokenCursor::Checkpoint &start,
-                                   const CppTokenCursor::Checkpoint &end,
+    QString readConsumedText(const TokenCursor::Checkpoint &start);
+    QString normalizeParameterText(const TokenCursor::Checkpoint &start,
+                                   const TokenCursor::Checkpoint &end,
                                    const SourcePosition &namePosition,
                                    bool &changed);
     QString normalizedTemplateParameter(const QString &name) const;
     void skipBalancedToken();
     bool parseLambda(LambdaInfo &result);
     QString readUntilDelimiter(const QSet<QString> &delimiters, DeclaratorInfo *declarator);
-    void skipExpression(const QSet<QString> &delimiters, DeclaratorInfo *declarator,
-                        bool collectEvaluationText);
+    void skipExpression(const QSet<QString> &delimiters, DeclaratorInfo *declarator);
     void skipTemplateRequiresClause();
     void skipRequiresClause();
     void skipTemplateDefaultArgument(bool nonType = false);
     void readNoexcept(NoexceptKind &kind, QString &expression);
     void applyTrailingReturn(TypeDerivation &function);
-    bool isBuiltinType(const QString &text) const;
-    bool isDeclarationDelimiter(const QString &text) const;
+    bool isBuiltinType(QStringView text) const;
+    bool isDeclarationDelimiter(QStringView text) const;
     bool consumePointerQualifier(TypeDerivation &derivation);
 
     struct TemplateParameterEntry {
@@ -98,7 +95,7 @@ private:
         QString encoded;
     };
 
-    CppTokenCursor &mCursor;
+    TokenCursor &mCursor;
     QString mClassName;
     QVector<TemplateParameterEntry> mTemplateParameters;
     SyntheticNameGenerator mSyntheticNameGenerator;

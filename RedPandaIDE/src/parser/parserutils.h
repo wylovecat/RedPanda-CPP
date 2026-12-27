@@ -23,10 +23,12 @@
 #include <QVector>
 #include <QDateTime>
 #include <memory>
+#include <vector>
+#include <QHash>
 #include <functional>
-#include "pptoken.h"
 #include "cpptypes.h"
 #include "cppscopes.h"
+#include "preprocessedtoken.h"
 
 using GetFileStreamFunc = std::function<bool (const QString&, QStringList&, int &)>;
 using GetFileVersionFunc = std::function<int (const QString&)>;
@@ -52,16 +54,176 @@ struct Define {
     QString value;
     QString filename;
     bool hardCoded;// if true, don't free memory (points to hard defines)
-    // fields for the pp-token expansion engine (phase 0.6)
-    QVector<PpToken> valueTokens; // tokenized body of an object-like macro
     QStringList paramNames; // parameter names in order ("..." for variadics)
-    ReplTokenList replacementList; // precompiled replacement list
+    MacroReplacementList replacementEntries; // views into value
+    SourcePosition sourcePosition;
+    int activeExpansionDepth = 0;
 };
 
 using PDefine = std::shared_ptr<Define>;
 
 using DefineMap = QHash<QString,PDefine>;
 using PDefineMap = std::shared_ptr<DefineMap>;
+
+// Single-threaded fixed-capacity open-addressing map with stable slot addresses.
+template <typename T>
+class QStringViewHashMap
+{
+public:
+    struct Slot {
+        QString key;
+        T value = T();
+        quint32 hash = 0;
+        int state = 0; // 0 empty, 1 used, 2 tombstone (key bound to slot)
+    };
+
+    explicit QStringViewHashMap(int fixedCapacity)
+    {
+        int cap = 16;
+        while (cap < fixedCapacity)
+            cap <<= 1;
+        mCapacity = cap;
+        mSlots.reserve(static_cast<size_t>(cap));
+    }
+
+    QStringViewHashMap(const QStringViewHashMap &) = delete;
+    QStringViewHashMap &operator=(const QStringViewHashMap &) = delete;
+    QStringViewHashMap(QStringViewHashMap &&) noexcept = default;
+    QStringViewHashMap &operator=(QStringViewHashMap &&) noexcept = default;
+
+    static quint32 hashKey(QStringView view)
+    {
+        return hashIdentifierText(view);
+    }
+
+    void insert(const QString &key, const T &value)
+    {
+        const quint32 h = hashKey(QStringView(key));
+        const size_t mask = static_cast<size_t>(mCapacity - 1);
+        size_t i = h & mask;
+        for (int n = 0; n < mCapacity; ++n) {
+            if (i >= mSlots.size())
+                mSlots.resize(i + 1);
+            Slot &s = mSlots[i];
+            if (s.state == 0) {
+                s.key = key;
+                s.value = value;
+                s.hash = h;
+                s.state = 1;
+                ++mSize;
+                mKeyIndices.push_back(static_cast<int>(i));
+                return;
+            }
+            if (s.hash == h && s.key == key) {
+                if (s.state == 2) {
+                    s.state = 1;
+                    ++mSize;
+                }
+                s.value = value;
+                return;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    T value(const QString &key, const T &defaultValue = T()) const
+    {
+        const T *ptr = valuePtr(key, hashKey(QStringView(key)));
+        return ptr ? *ptr : defaultValue;
+    }
+
+    T value(QStringView key, const T &defaultValue = T()) const
+    {
+        const T *ptr = valuePtr(key, hashKey(key));
+        return ptr ? *ptr : defaultValue;
+    }
+
+    const T *valuePtr(QStringView key, quint32 h) const
+    {
+        const int idx = findIndex(key, h);
+        return idx >= 0 ? &mSlots[idx].value : nullptr;
+    }
+
+    bool contains(const QString &key) const
+    {
+        return findIndex(key, hashKey(QStringView(key))) >= 0;
+    }
+
+    bool contains(QStringView key) const
+    {
+        return findIndex(key, hashKey(key)) >= 0;
+    }
+
+    bool remove(const QString &key)
+    {
+        return removeImpl(key, hashKey(QStringView(key)));
+    }
+
+    bool remove(QStringView key)
+    {
+        return removeImpl(key, hashKey(key));
+    }
+
+    template <typename F>
+    void forEach(const F &fn) const
+    {
+        for (int idx : mKeyIndices) {
+            const Slot &s = mSlots[idx];
+            if (s.state == 1)
+                fn(s.key, s.value);
+        }
+    }
+
+    int size() const { return mSize; }
+    bool isEmpty() const { return mSize == 0; }
+
+    void clear()
+    {
+        for (Slot &s : mSlots) {
+            s.value = T();
+            s.key.clear();
+            s.hash = 0;
+            s.state = 0;
+        }
+        mSize = 0;
+        mKeyIndices.clear();
+    }
+
+private:
+    template <typename Q>
+    int findIndex(const Q &key, quint32 h) const
+    {
+        const size_t mask = static_cast<size_t>(mCapacity - 1);
+        size_t i = h & mask;
+        for (int n = 0; n < mCapacity; ++n) {
+            if (i >= mSlots.size() || mSlots[i].state == 0)
+                return -1;
+            const Slot &s = mSlots[i];
+            if (s.state == 1 && s.hash == h && s.key == key)
+                return static_cast<int>(i);
+            i = (i + 1) & mask;
+        }
+        return -1;
+    }
+
+    template <typename Q>
+    bool removeImpl(const Q &key, quint32 h)
+    {
+        const int idx = findIndex(key, h);
+        if (idx < 0)
+            return false;
+        Slot &s = mSlots[idx];
+        s.value = T();
+        s.state = 2;
+        --mSize;
+        return true;
+    }
+
+    std::vector<Slot> mSlots;
+    std::vector<int> mKeyIndices; // indices of slots ever assigned a key (state 0 -> 1 only)
+    int mCapacity = 0;
+    int mSize = 0;
+};
 
 enum class KeywordType {
     SkipItself,  // skip itself
@@ -530,8 +692,8 @@ public:
     ParsedFileInfo(const QString& fileName): mFileName {fileName} { }
     ParsedFileInfo(const ParsedFileInfo&)=delete;
     ParsedFileInfo& operator=(const ParsedFileInfo&)=delete;
-    void setBranchVisibility(const QMap<int, bool> &branches) { mBranches = branches; }
-    bool isLineVisible(int line) const;
+    void setBranchActiveByLine(const QMap<int, bool> &branches) { mBranchActiveByLine = branches; }
+    bool isLineInActiveBranch(int line) const;
     void addInclude(const QString &fileName) { mIncludes.insert(fileName); }
     void addDirectInclude(const QString &fileName) { mDirectIncludes.append(fileName); }
     bool including(const QString &fileName) const { return mIncludes.contains(fileName); }
@@ -580,7 +742,7 @@ private:
     QSet<QString> mUsings; // namespaces it usings
     WeakStatementMap mStatements; // but we don't save temporary statements (full name as key)
     CppScopes mScopes; // int is start line of the statement scope
-    QMap<int,bool> mBranches;
+    QMap<int,bool> mBranchActiveByLine;
     QDateTime mLastModified;
     qint64 mFileSize = -1;
     int mContentVersion = 0;
@@ -673,7 +835,8 @@ QString getHeaderFilename(const QString& relativeTo, const QString& line,
 
 QString getLocalHeaderFilename(const QString& relativeTo, const QString& fileName);
 
-QString getSystemHeaderFilename(const QString& fileName, const QStringList& includePaths);
+QString getSystemHeaderFilename(const QString& fileName, const QStringList& includePaths,
+                               int fromIndex = 0);
 bool isSystemHeaderFile(const QString& fileName, const QSet<QString>& includePaths);
 bool isHFile(const QString& filename);
 bool isCFile(const QString& filename);
