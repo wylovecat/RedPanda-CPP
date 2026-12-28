@@ -52,8 +52,6 @@ struct DeclarationProfile {
     qint64 constructorCheckCalls = 0;
     qint64 templateTextCalls = 0;
     qint64 templateTextTokens = 0;
-    qint64 sourceTextCalls = 0;
-    qint64 normalizedTextCalls = 0;
     qint64 simpleCalls = 0;
     qint64 simpleFailures = 0;
     qint64 failedTemplateTextTokens = 0;
@@ -70,8 +68,7 @@ struct DeclarationProfile {
                    << "templateText" << templateTextMs / 1000000.0
                    << "calls" << templateTextCalls << "tokens" << templateTextTokens
                    << "simpleCalls" << simpleCalls << "simpleFailures" << simpleFailures
-                   << "failedTemplateTokens" << failedTemplateTextTokens
-                   << "sourceCalls" << sourceTextCalls << "normalizedCalls" << normalizedTextCalls;
+                   << "failedTemplateTokens" << failedTemplateTextTokens;
         qWarning() << "DECLARATION_SELF"
                    << "simple" << simpleSelfNs / 1000000.0
                    << "specifiers" << specifiersSelfNs / 1000000.0
@@ -180,7 +177,7 @@ struct Latin1Keywords {
         while (lo < hi) {
             const int mid = lo + (hi - lo) / 2;
             const QLatin1String kw = items.at(mid);
-            const int cmp = text.compare(kw);
+            const int cmp = compareTokenText(text, kw);
             if (cmp == 0)
                 return true;
             if (cmp < 0)
@@ -213,31 +210,93 @@ bool isClangTypeBuiltin(QStringView text)
     return names.contains(text);
 }
 
+bool isTypeBuiltin(QStringView text, CppCompilerType compilerType)
+{
+    static const Latin1Keywords gccNames = makeKeywords({
+        "__add_lvalue_reference", "__add_rvalue_reference", "__add_pointer",
+        "__decay", "__remove_all_extents", "__remove_cv", "__remove_cvref", "__remove_extent",
+        "__remove_pointer", "__remove_reference"
+    });
+    if (isClangTypeBuiltin(text))
+        return true;
+    return compilerType == CppCompilerType::GCC && gccNames.contains(text);
+}
+
 bool supportsDeclarationName(CppCompilerType compilerType, QStringView text,
-                             Latin1Keywords standard, Latin1Keywords gcc,
-                             Latin1Keywords clang)
+                             const Latin1Keywords &standard, const Latin1Keywords &gcc,
+                             const Latin1Keywords &clang)
 {
     if (standard.contains(text))
         return true;
     return compilerType == CppCompilerType::GCC ? gcc.contains(text) : clang.contains(text);
 }
 
-bool isNonDeclarationStartKeyword(QStringView text)
+bool isNonDeclarationStartCppKeyword(CppKeyword kw)
 {
-    static const Latin1Keywords keywords = makeKeywords({
-        "_Pragma", "__attribute", "__attribute__", "__asm",
-        "alignas", "alignof", "and", "and_eq", "asm", "atomic_cancel",
-        "atomic_commit", "atomic_noexcept", "bitand", "bitor", "break",
-        "case", "catch", "compl", "concept", "const_cast", "continue",
-        "co_await", "co_return", "co_yield", "default", "delete", "do",
-        "dynamic_cast", "else", "false", "for", "goto", "if",
-        "new", "noexcept", "not", "not_eq", "nullptr", "or", "or_eq",
-        "private", "protected", "public", "reflexpr", "reinterpret_cast",
-        "requires", "return", "sizeof", "static_assert", "static_cast",
-        "switch", "this", "throw", "true", "try", "typeid", "while",
-        "xor", "xor_eq"
-    });
-    return keywords.contains(text);
+    switch (kw) {
+    case CppKeyword::PragmaKeyword:
+    case CppKeyword::GnuAttribute:
+    case CppKeyword::GnuAttributeAlt:
+    case CppKeyword::GnuAsm:
+    case CppKeyword::Alignas:
+    case CppKeyword::Alignof:
+    case CppKeyword::And:
+    case CppKeyword::AndEq:
+    case CppKeyword::Asm:
+    case CppKeyword::AtomicCancel:
+    case CppKeyword::AtomicCommit:
+    case CppKeyword::AtomicNoexcept:
+    case CppKeyword::Bitand:
+    case CppKeyword::Bitor:
+    case CppKeyword::Break:
+    case CppKeyword::Case:
+    case CppKeyword::Catch:
+    case CppKeyword::Compl:
+    case CppKeyword::Concept:
+    case CppKeyword::ConstCast:
+    case CppKeyword::Continue:
+    case CppKeyword::CoAwait:
+    case CppKeyword::CoReturn:
+    case CppKeyword::CoYield:
+    case CppKeyword::Default:
+    case CppKeyword::Delete:
+    case CppKeyword::Do:
+    case CppKeyword::DynamicCast:
+    case CppKeyword::Else:
+    case CppKeyword::False:
+    case CppKeyword::For:
+    case CppKeyword::Goto:
+    case CppKeyword::If:
+    case CppKeyword::New:
+    case CppKeyword::Noexcept:
+    case CppKeyword::Not:
+    case CppKeyword::NotEq:
+    case CppKeyword::Nullptr:
+    case CppKeyword::Or:
+    case CppKeyword::OrEq:
+    case CppKeyword::Private:
+    case CppKeyword::Protected:
+    case CppKeyword::Public:
+    case CppKeyword::Reflexpr:
+    case CppKeyword::ReinterpretCast:
+    case CppKeyword::Requires:
+    case CppKeyword::Return:
+    case CppKeyword::Sizeof:
+    case CppKeyword::StaticAssert:
+    case CppKeyword::StaticCast:
+    case CppKeyword::Switch:
+    case CppKeyword::This:
+    case CppKeyword::Throw:
+    case CppKeyword::True:
+    case CppKeyword::Try:
+    case CppKeyword::Typeid:
+    case CppKeyword::While:
+    case CppKeyword::Xor:
+    case CppKeyword::XorEq:
+        return true;
+    default:
+        return false;
+    }
 }
 
 }
@@ -281,7 +340,7 @@ void CppDeclarationParser::restoreTemplateParameters(int checkpoint)
     mTemplateParameters.remove(checkpoint, mTemplateParameters.count() - checkpoint);
 }
 
-QString CppDeclarationParser::normalizedTemplateParameter(const QString &name) const
+QString CppDeclarationParser::normalizedTemplateParameter(QStringView name) const
 {
     for (int i = mTemplateParameters.count() - 1; i >= 0; --i) {
         if (mTemplateParameters[i].original == name)
@@ -314,7 +373,7 @@ bool CppDeclarationParser::parseSimpleDeclaration(DeclarationInfo &result)
         ~TemplateParameterScope() { parser->restoreTemplateParameters(checkpoint); }
     } templateParameterScope{this, checkpoint};
     TokenCursor::Checkpoint start = mCursor.checkpoint();
-    if (isNonDeclarationStartKeyword(mCursor.currentText())) {
+    if (isNonDeclarationStartCppKeyword(mCursor.current().keyword)) {
 #ifdef REDPANDA_PARSER_DECLARATION_PROFILE
         ++declarationProfile.simpleFailures;
 #endif
@@ -339,17 +398,16 @@ bool CppDeclarationParser::parseSimpleDeclaration(DeclarationInfo &result)
     bool deductionGuide = mCursor.peek().text == QLatin1String("(")
             && mCursor.peek().matchingBracketIndex > mCursor.index()
             && mCursor.peek(mCursor.peek().matchingBracketIndex - mCursor.index() + 1).text == QLatin1String("->");
-    bool withoutSpecifiers = mCursor.currentText() == QLatin1String("~")
-            || mCursor.currentText() == QLatin1String("operator")
+    bool withoutSpecifiers = tokenTextEquals(mCursor.currentText(), QLatin1String("~"))
+            || tokenTextEquals(mCursor.currentText(), QLatin1String("operator"))
             || (mCursor.current().kind == CppTokenizer::TokenKind::Identifier
-                && mCursor.currentText() != QLatin1String("explicit")
-                && mCursor.currentText() != QLatin1String("decltype")
+                && !tokenTextEquals(mCursor.currentText(), QLatin1String("explicit"))
+                && !tokenTextEquals(mCursor.currentText(), QLatin1String("decltype"))
                 && !isBuiltinType(mCursor.currentText())
-                && !isClangTypeBuiltin(mCursor.currentText().toString())
+                && !isTypeBuiltin(mCursor.currentText(), mOptions.compilerType)
                 && mCursor.peek().text == QLatin1String("(")
-                && (deductionGuide || (!currentClassName().isEmpty()
-                     && mCursor.currentText() == currentClassName()
-                        .section('<', 0, 0).section("::", -1, -1))
+                && (deductionGuide || (!mClassName.isEmpty()
+                     && mCursor.currentText() == mClassName)
                     || outOfClassConstructor()));
     if (!withoutSpecifiers && !parseDeclSpecifierSeq(result.specifiers, true)) {
 #ifdef REDPANDA_PARSER_DECLARATION_PROFILE
@@ -360,7 +418,7 @@ bool CppDeclarationParser::parseSimpleDeclaration(DeclarationInfo &result)
         mCursor.restore(start);
         return false;
     }
-    if (mCursor.currentText() == QLatin1String("["))
+    if (tokenTextEquals(mCursor.currentText(), QLatin1String("[")))
         return parseStructuredBinding(result);
 
     if (!parseInitDeclaratorList(result)) {
@@ -404,6 +462,16 @@ bool CppDeclarationParser::parseInitDeclaratorList(DeclarationInfo &result)
             } else if (function && mCursor.consume("delete")) {
                 result.declarators.last().definitionKind = DeclaratorDefinitionKind::Deleted;
                 explicitDefinition = true;
+            } else if (function && mCursor.currentText() == QLatin1String("0")) {
+                TokenCursor::Checkpoint next = mCursor.checkpoint();
+                mCursor.advance();
+                if (tokenTextEquals(mCursor.currentText(), QLatin1String(";"))
+                        || tokenTextEquals(mCursor.currentText(), QLatin1String(","))) {
+                    result.declarators.last().pureVirtual = true;
+                    explicitDefinition = true;
+                } else {
+                    mCursor.restore(next);
+                }
             }
             if (!explicitDefinition) {
                 result.declarators.last().initializerPosition = mCursor.current().position;
@@ -419,7 +487,7 @@ bool CppDeclarationParser::parseInitDeclaratorList(DeclarationInfo &result)
                 }
             }
         }
-        if (!mCursor.atEnd() && mCursor.currentText() == QLatin1String("{")) {
+        if (!mCursor.atEnd() && tokenTextEquals(mCursor.currentText(), QLatin1String("{"))) {
             bool function = !declarator.derivations.isEmpty()
                     && declarator.derivations.first().kind == TypeDerivationKind::Function;
             if (!function) {
@@ -427,12 +495,15 @@ bool CppDeclarationParser::parseInitDeclaratorList(DeclarationInfo &result)
                 skipBalancedToken();
             }
         }
-        if (!mCursor.atEnd() && mCursor.currentText() == QLatin1String("("))
+        if (!mCursor.atEnd() && tokenTextEquals(mCursor.currentText(), QLatin1String("(")))
             skipBalancedToken();
         if (mCursor.consume(":")) {
             bool function = !declarator.derivations.isEmpty()
                     && declarator.derivations.first().kind == TypeDerivationKind::Function;
-            skipExpression(function ? QSet<QString>{"{"} : QSet<QString>{",", ";"}, nullptr);
+            if (function)
+                skipExpression({"{"}, nullptr);
+            else
+                skipExpression({",", ";"}, nullptr);
         }
         if (mCursor.consume(","))
             continue;
@@ -446,7 +517,7 @@ bool CppDeclarationParser::parseStructuredBinding(DeclarationInfo &result)
     TokenCursor::Checkpoint start = mCursor.checkpoint();
     result.structuredBinding = true;
     mCursor.advance();
-    while (!mCursor.atEnd() && mCursor.currentText() != QLatin1String("]")) {
+    while (!mCursor.atEnd() && !tokenTextEquals(mCursor.currentText(), QLatin1String("]"))) {
         if (mCursor.current().kind != CppTokenizer::TokenKind::Identifier) {
             mCursor.restore(start);
             return false;
@@ -459,7 +530,7 @@ bool CppDeclarationParser::parseStructuredBinding(DeclarationInfo &result)
         mCursor.advance();
         if (mCursor.consume(","))
             continue;
-        if (mCursor.currentText() != QLatin1String("]")) {
+        if (!tokenTextEquals(mCursor.currentText(), QLatin1String("]"))) {
             mCursor.restore(start);
             return false;
         }
@@ -500,8 +571,8 @@ bool CppDeclarationParser::parseTemplatePrefix(DeclarationInfo &result)
                 TemplateParameterInfo parameter;
                 if (mCursor.consume("template")) {
                     parameter.kind = TemplateParameterKind::TemplateTemplate;
-                    if (mCursor.currentText() == QLatin1String("<"))
-                        readBalancedToken("<", ">");
+                    if (tokenTextEquals(mCursor.currentText(), QLatin1String("<")))
+                        readBalancedToken("<", ">", false);
                     if (!mCursor.consume("class"))
                         mCursor.consume("typename");
                 } else if (mCursor.consume("class") || mCursor.consume("typename")) {
@@ -540,7 +611,7 @@ bool CppDeclarationParser::parseTemplatePrefix(DeclarationInfo &result)
 
                 if (mCursor.consume(","))
                     continue;
-                if (mCursor.currentText() == QLatin1String(">") || mCursor.currentText() == QLatin1String(">>")) {
+                if (tokenTextEquals(mCursor.currentText(), QLatin1String(">")) || tokenTextEquals(mCursor.currentText(), QLatin1String(">>"))) {
                     mCursor.consumeGreater();
                     break;
                 }
@@ -568,7 +639,7 @@ void CppDeclarationParser::setCurrentClassName(const QString &className)
 
 bool CppDeclarationParser::skipTemplateArguments()
 {
-    if (mCursor.atEnd() || mCursor.currentText() != QLatin1String("<"))
+    if (mCursor.atEnd() || !tokenTextEquals(mCursor.currentText(), QLatin1String("<")))
         return false;
     int level = 0;
     while (!mCursor.atEnd()) {
@@ -611,25 +682,25 @@ bool CppDeclarationParser::isConstructorDeclaration()
     ++declarationProfile.constructorCheckCalls;
 #endif
     TokenCursor::Checkpoint checkpoint = mCursor.checkpoint();
-    QString previousPart;
-    QString lastPart;
+    QStringView previousPart;
+    QStringView lastPart;
     int partCount = 0;
     bool hasOperator = false;
     mCursor.consume("::");
-    while (mCursor.currentText() == QLatin1String("~")
+    while (tokenTextEquals(mCursor.currentText(), QLatin1String("~"))
            || mCursor.current().kind == CppTokenizer::TokenKind::Identifier) {
         mCursor.consume("~");
         if (mCursor.current().kind != CppTokenizer::TokenKind::Identifier) {
             mCursor.restore(checkpoint);
             return false;
         }
-        if (mCursor.currentText() == QLatin1String("operator"))
+        if (tokenTextEquals(mCursor.currentText(), QLatin1String("operator")))
             hasOperator = true;
         previousPart = lastPart;
-        lastPart = mCursor.currentText().toString();
+        lastPart = mCursor.currentText();
         ++partCount;
         mCursor.advance();
-        if (mCursor.currentText() == QLatin1String("<") && !skipTemplateArguments()) {
+        if (tokenTextEquals(mCursor.currentText(), QLatin1String("<")) && !skipTemplateArguments()) {
             mCursor.restore(checkpoint);
             return false;
         }
@@ -640,7 +711,7 @@ bool CppDeclarationParser::isConstructorDeclaration()
         mCursor.restore(checkpoint);
         return true;
     }
-    if (mCursor.currentText() != QLatin1String("(")) {
+    if (!tokenTextEquals(mCursor.currentText(), QLatin1String("("))) {
         mCursor.restore(checkpoint);
         return false;
     }
@@ -652,6 +723,38 @@ bool CppDeclarationParser::isConstructorDeclaration()
     return partCount >= 2 && lastPart == previousPart;
 }
 
+namespace {
+
+bool isBuiltinCppKeyword(CppKeyword kw)
+{
+    switch (kw) {
+    case CppKeyword::Auto: case CppKeyword::Void: case CppKeyword::Bool:
+    case CppKeyword::Char: case CppKeyword::WcharT: case CppKeyword::Char8T:
+    case CppKeyword::Char16T: case CppKeyword::Char32T: case CppKeyword::Short:
+    case CppKeyword::Int: case CppKeyword::Long: case CppKeyword::Signed:
+    case CppKeyword::Unsigned: case CppKeyword::Float: case CppKeyword::Double:
+    case CppKeyword::ComplexExt: case CppKeyword::GnuComplexAlt:
+    case CppKeyword::GnuInt128: case CppKeyword::GnuFloat128:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool isTypeSpecifierCppKeyword(CppKeyword kw)
+{
+    switch (kw) {
+    case CppKeyword::Struct: case CppKeyword::Class: case CppKeyword::Union:
+    case CppKeyword::Enum: case CppKeyword::Decltype: case CppKeyword::Typename:
+    case CppKeyword::GnuTypeof: case CppKeyword::GnuTypeofAlt:
+        return true;
+    default:
+        return false;
+    }
+}
+
+} // namespace
+
 bool CppDeclarationParser::parseDeclSpecifierSeq(DeclSpecifierInfo &result, bool allowConstructor)
 {
     DeclarationProfileScope profileScope(declarationProfile.specifiersMs,
@@ -660,24 +763,6 @@ bool CppDeclarationParser::parseDeclSpecifierSeq(DeclSpecifierInfo &result, bool
     result = DeclSpecifierInfo();
     bool hasType = false;
     bool constructor = false;
-    static const Latin1Keywords standardInlineSpecifiers = makeKeywords({"inline"});
-    static const Latin1Keywords gccInlineSpecifiers = makeKeywords({"__inline", "__inline__"});
-    static const Latin1Keywords clangInlineSpecifiers = makeKeywords({"__inline", "__inline__", "__forceinline"});
-    static const Latin1Keywords standardCvQualifiers = makeKeywords({"const", "volatile"});
-    static const Latin1Keywords gccCvQualifiers = makeKeywords({"__volatile__"});
-    static const Latin1Keywords clangCvQualifiers = makeKeywords({"__volatile__"});
-    static const Latin1Keywords standardIgnoredSpecifiers;
-    static const Latin1Keywords gccIgnoredSpecifiers = makeKeywords({
-        "__cdecl", "__stdcall", "__thiscall", "__fastcall"
-    });
-    static const Latin1Keywords clangIgnoredSpecifiers = makeKeywords({
-        "__cdecl", "__stdcall", "__thiscall", "__fastcall", "__vectorcall", "__unaligned"
-    });
-    static const Latin1Keywords standardTypeSpecifiers = makeKeywords({
-        "struct", "class", "union", "enum", "decltype", "typename"
-    });
-    static const Latin1Keywords gccTypeSpecifiers = makeKeywords({"__typeof", "__typeof__"});
-    static const Latin1Keywords clangTypeSpecifiers = makeKeywords({"__typeof", "__typeof__"});
     while (!mCursor.atEnd()) {
         constructor = allowConstructor && !hasType
                 && !result.properties.testFlag(DeclSpecifierProperty::Typedef)
@@ -686,47 +771,68 @@ bool CppDeclarationParser::parseDeclSpecifierSeq(DeclSpecifierInfo &result, bool
             break;
         const QStringView text = mCursor.currentText();
         DeclSpecifierProperty property = DeclSpecifierProperty::None;
-        if (text == QLatin1String("static")) property = DeclSpecifierProperty::Static;
-        else if (text == QLatin1String("extern")) property = DeclSpecifierProperty::Extern;
-        else if (text == QLatin1String("register")) property = DeclSpecifierProperty::Register;
-        else if (text == QLatin1String("thread_local")) property = DeclSpecifierProperty::ThreadLocal;
-        else if (text == QLatin1String("mutable")) property = DeclSpecifierProperty::Mutable;
-        else if (supportsDeclarationName(mOptions.compilerType, text, standardInlineSpecifiers,
-                                         gccInlineSpecifiers, clangInlineSpecifiers))
-            property = DeclSpecifierProperty::Inline;
-        else if (text == QLatin1String("virtual")) property = DeclSpecifierProperty::Virtual;
-        else if (text == QLatin1String("friend")) property = DeclSpecifierProperty::Friend;
-        else if (text == QLatin1String("constexpr")) property = DeclSpecifierProperty::Constexpr;
-        else if (text == QLatin1String("consteval")) property = DeclSpecifierProperty::Consteval;
-        else if (text == QLatin1String("constinit")) property = DeclSpecifierProperty::Constinit;
-        else if (text == QLatin1String("explicit")) property = DeclSpecifierProperty::Explicit;
-        else if (text == QLatin1String("typedef")) property = DeclSpecifierProperty::Typedef;
+        switch (mCursor.current().keyword) {
+        case CppKeyword::Static: property = DeclSpecifierProperty::Static; break;
+        case CppKeyword::Extern: property = DeclSpecifierProperty::Extern; break;
+        case CppKeyword::Register: property = DeclSpecifierProperty::Register; break;
+        case CppKeyword::ThreadLocal: property = DeclSpecifierProperty::ThreadLocal; break;
+        case CppKeyword::Mutable: property = DeclSpecifierProperty::Mutable; break;
+        case CppKeyword::Inline:
+        case CppKeyword::GnuInline:
+        case CppKeyword::GnuInlineAlt:
+            property = DeclSpecifierProperty::Inline; break;
+        case CppKeyword::ForceInlineMs:
+            if (mOptions.compilerType == CppCompilerType::Clang)
+                property = DeclSpecifierProperty::Inline;
+            break;
+        case CppKeyword::Virtual: property = DeclSpecifierProperty::Virtual; break;
+        case CppKeyword::Friend: property = DeclSpecifierProperty::Friend; break;
+        case CppKeyword::Constexpr: property = DeclSpecifierProperty::Constexpr; break;
+        case CppKeyword::Consteval: property = DeclSpecifierProperty::Consteval; break;
+        case CppKeyword::Constinit: property = DeclSpecifierProperty::Constinit; break;
+        case CppKeyword::Explicit: property = DeclSpecifierProperty::Explicit; break;
+        case CppKeyword::Typedef: property = DeclSpecifierProperty::Typedef; break;
+        default: break;
+        }
         if (property != DeclSpecifierProperty::None) {
             result.properties.setFlag(property);
             mCursor.advance();
-            if (property == DeclSpecifierProperty::Explicit && mCursor.currentText() == QLatin1String("("))
+            if (property == DeclSpecifierProperty::Explicit && tokenTextEquals(mCursor.currentText(), QLatin1String("(")))
                 skipBalancedToken();
             continue;
         }
-        if (supportsDeclarationName(mOptions.compilerType, text, standardCvQualifiers,
-                                    gccCvQualifiers, clangCvQualifiers)) {
-            result.type.qualifiers.setFlag(text == QLatin1String("const")
-                    ? TypeQualifier::Const : TypeQualifier::Volatile);
+        switch (mCursor.current().keyword) {
+        case CppKeyword::Const:
+            result.type.qualifiers.setFlag(TypeQualifier::Const);
             mCursor.advance();
             continue;
-        }
-        if (supportsDeclarationName(mOptions.compilerType, text, standardIgnoredSpecifiers,
-                                    gccIgnoredSpecifiers, clangIgnoredSpecifiers)) {
+        case CppKeyword::Volatile:
+        case CppKeyword::GnuVolatile:
+            result.type.qualifiers.setFlag(TypeQualifier::Volatile);
             mCursor.advance();
             continue;
+        case CppKeyword::MsCdecl:
+        case CppKeyword::MsStdcall:
+        case CppKeyword::MsThiscall:
+        case CppKeyword::MsFastcall:
+            mCursor.advance();
+            continue;
+        case CppKeyword::MsVectorcall:
+        case CppKeyword::MsUnaligned:
+            if (mOptions.compilerType == CppCompilerType::Clang) {
+                mCursor.advance();
+                continue;
+            }
+            break;
+        default: break;
         }
 
-        bool typeWord = isBuiltinType(text)
-                || supportsDeclarationName(mOptions.compilerType, text, standardTypeSpecifiers,
-                                           gccTypeSpecifiers, clangTypeSpecifiers)
+        const CppKeyword kw = mCursor.current().keyword;
+        const bool builtinKw = isBuiltinCppKeyword(kw);
+        const bool typeWord = builtinKw || isTypeSpecifierCppKeyword(kw)
                 || (mCursor.current().kind == CppTokenizer::TokenKind::Identifier
-                    && !isNonDeclarationStartKeyword(text));
-        if (!typeWord || (hasType && !isBuiltinType(text)))
+                    && !isNonDeclarationStartCppKeyword(kw));
+        if (!typeWord || (hasType && !builtinKw))
             break;
 
         TypeInfo part;
@@ -801,7 +907,7 @@ bool CppDeclarationParser::parseDeclarator(DeclaratorInfo &result)
             return false;
         }
     } else if (!mCursor.atEnd()) {
-        if (mCursor.currentText() == QLatin1String("operator")) {
+        if (tokenTextEquals(mCursor.currentText(), QLatin1String("operator"))) {
             result.namePosition = mCursor.current().position;
             result.name = parseOperatorName();
         } else if (mCursor.consume("~")) {
@@ -842,9 +948,9 @@ bool CppDeclarationParser::parseDeclarator(DeclaratorInfo &result)
         }
     }
     if (result.name == QLatin1String("operator")) {
-        if (mCursor.currentText() == QLatin1String("("))
+        if (tokenTextEquals(mCursor.currentText(), QLatin1String("(")))
             result.name += readBalancedToken("(", ")");
-        else if (mCursor.currentText() == QLatin1String("["))
+        else if (tokenTextEquals(mCursor.currentText(), QLatin1String("[")))
             result.name += readBalancedToken("[", "]");
         else if (!mCursor.atEnd()) {
             appendToken(result.name, mCursor.currentText());
@@ -853,11 +959,11 @@ bool CppDeclarationParser::parseDeclarator(DeclaratorInfo &result)
     }
 
     while (!mCursor.atEnd()) {
-        if (mCursor.currentText() == QLatin1String("[")) {
+        if (tokenTextEquals(mCursor.currentText(), QLatin1String("["))) {
             result.derivations.append(TypeDerivation::array(readBalancedToken("[", "]")));
             continue;
         }
-        if (mCursor.currentText() == QLatin1String("(")) {
+        if (tokenTextEquals(mCursor.currentText(), QLatin1String("("))) {
             TypeDerivation function;
             if (!parseFunctionSuffix(function))
                 break;
@@ -917,17 +1023,21 @@ bool CppDeclarationParser::parseFunctionSuffix(TypeDerivation &function)
     }
 
     while (!mCursor.atEnd()) {
-        if (mCursor.consume("const"))
+        const CppKeyword kw = mCursor.current().keyword;
+        if (kw == CppKeyword::Const) {
             function.qualifiers.setFlag(TypeQualifier::Const);
-        else if (mCursor.consume("volatile"))
+            mCursor.advance();
+        } else if (kw == CppKeyword::Volatile) {
             function.qualifiers.setFlag(TypeQualifier::Volatile);
-        else if (mCursor.consume("&&"))
+            mCursor.advance();
+        } else if (kw == CppKeyword::Noexcept) {
+            mCursor.advance();
+            readNoexcept(function.noexceptKind, function.noexceptExpression);
+        } else if (mCursor.consume("&&"))
             function.refQualifier = ReferenceQualifier::Rvalue;
         else if (mCursor.consume("&"))
             function.refQualifier = ReferenceQualifier::Lvalue;
-        else if (mCursor.consume("noexcept")) {
-            readNoexcept(function.noexceptKind, function.noexceptExpression);
-        } else if (mCursor.consume("override")) {
+        else if (mCursor.consume("override")) {
             function.functionProperties.setFlag(FunctionProperty::Override);
         } else if (mCursor.consume("final")) {
         } else {
@@ -975,8 +1085,9 @@ bool CppDeclarationParser::parseParameter(ParameterInfo &result)
     if (!parseDeclarator(declarator))
         return false;
     result = ParameterInfo();
-    result.normalizedText = normalizeParameterText(start, mCursor.checkpoint(), declarator.namePosition,
-                                                   result.normalizationChanged);
+    if (!mTemplateParameters.isEmpty())
+        result.normalizedText = normalizeParameterText(start, mCursor.checkpoint(), declarator.namePosition,
+                                                       result.normalizationChanged);
     result.type = std::make_shared<TypeInfo>(specifiers.type);
     appendTypeDerivation(*result.type, declarator);
     result.name = declarator.name;
@@ -992,29 +1103,31 @@ bool CppDeclarationParser::parseTypeName(TypeInfo &result)
     TokenCursor::Checkpoint start = mCursor.checkpoint();
     result = TypeInfo();
     QString prefix;
-    if (mCursor.currentText() == QLatin1String("struct") || mCursor.currentText() == QLatin1String("class")
-            || mCursor.currentText() == QLatin1String("union")) {
-        prefix = mCursor.currentText().toString();
+    switch (mCursor.current().keyword) {
+    case CppKeyword::Struct: prefix = QLatin1String("struct"); mCursor.advance(); break;
+    case CppKeyword::Class: prefix = QLatin1String("class"); mCursor.advance(); break;
+    case CppKeyword::Union: prefix = QLatin1String("union"); mCursor.advance(); break;
+    case CppKeyword::Enum:
+        prefix = QLatin1String("enum");
         mCursor.advance();
-    } else if (mCursor.consume("enum")) {
-        prefix = "enum";
-        if (mCursor.currentText() == QLatin1String("class") || mCursor.currentText() == QLatin1String("struct")) {
-            prefix.append(QLatin1Char(' ')); prefix.append(mCursor.currentText());
+        if (mCursor.current().keyword == CppKeyword::Class) {
+            prefix.append(QLatin1String(" class"));
+            mCursor.advance();
+        } else if (mCursor.current().keyword == CppKeyword::Struct) {
+            prefix.append(QLatin1String(" struct"));
             mCursor.advance();
         }
-    } else if (mCursor.consume("typename")) {
-        prefix = "typename";
+        break;
+    case CppKeyword::Typename: prefix = QLatin1String("typename"); mCursor.advance(); break;
+    default: break;
     }
 
-    static const Latin1Keywords standardDecltypeSpecifiers = makeKeywords({"decltype"});
-    static const Latin1Keywords gccDecltypeSpecifiers = makeKeywords({"__typeof", "__typeof__"});
-    static const Latin1Keywords clangDecltypeSpecifiers = makeKeywords({"__typeof", "__typeof__"});
-    if (supportsDeclarationName(mOptions.compilerType, mCursor.currentText(),
-                                standardDecltypeSpecifiers, gccDecltypeSpecifiers,
-                                clangDecltypeSpecifiers)) {
+    const CppKeyword decltypeKw = mCursor.current().keyword;
+    if (decltypeKw == CppKeyword::Decltype || decltypeKw == CppKeyword::GnuTypeof
+            || decltypeKw == CppKeyword::GnuTypeofAlt) {
         mCursor.advance();
         result.qualifiedName = "decltype";
-        if (mCursor.currentText() == QLatin1String("("))
+        if (tokenTextEquals(mCursor.currentText(), QLatin1String("(")))
             result.qualifiedName += readBalancedToken("(", ")");
         while (mCursor.consume("::"))
             result.qualifiedName += "::" + parseQualifiedNameText();
@@ -1034,10 +1147,10 @@ bool CppDeclarationParser::parseTypeName(TypeInfo &result)
             break;
         name += text;
         mCursor.advance();
-        if (isClangTypeBuiltin(name) && mCursor.currentText() == QLatin1String("("))
+        if (tokenTextEquals(mCursor.currentText(), QLatin1String("(")) && isTypeBuiltin(name, mOptions.compilerType))
             name += readBalancedToken("(", ")");
-        if (mCursor.currentText() == QLatin1String("<")) {
-            if (readBalancedToken("<", ">", true).isEmpty()) {
+        if (tokenTextEquals(mCursor.currentText(), QLatin1String("<"))) {
+            if (readBalancedToken("<", ">", false).isEmpty()) {
                 mCursor.restore(start);
                 return false;
             }
@@ -1074,7 +1187,7 @@ bool CppDeclarationParser::parseTemplateArguments(TypeInfo &result)
         CppDeclarationParser parser(cursor, mOptions);
         DeclSpecifierInfo specifiers;
         if (parser.parseDeclSpecifierSeq(specifiers)) {
-            if (cursor.currentText() == QLatin1String("(")) {
+            if (tokenTextEquals(cursor.currentText(), QLatin1String("("))) {
                 TypeDerivation function;
                 if (parser.parseFunctionSuffix(function) && cursor.atEnd()) {
                     specifiers.type.derivations.append(function);
@@ -1107,7 +1220,8 @@ bool CppDeclarationParser::parseTemplateArguments(TypeInfo &result)
         const QStringView text = mCursor.currentText();
         if (mCursor.current().matchingBracketIndex > mCursor.index()) {
             readBalancedToken(
-                    text.toString(), text == QLatin1String("(") ? ")" : text == QLatin1String("[") ? "]" : "}");
+                    text == QLatin1String("(") ? "(" : text == QLatin1String("[") ? "[" : "{",
+                    text == QLatin1String("(") ? ")" : text == QLatin1String("[") ? "]" : "}", false);
             continue;
         }
         if (mCursor.current().kind == CppTokenizer::TokenKind::Operator) {
@@ -1145,29 +1259,29 @@ QString CppDeclarationParser::parseOperatorName()
     mCursor.advance();
     if (mCursor.atEnd())
         return result;
-    if (mCursor.currentText() == QLatin1String("("))
+    if (tokenTextEquals(mCursor.currentText(), QLatin1String("(")))
         result += readBalancedToken("(", ")");
-    else if (mCursor.currentText() == QLatin1String("["))
+    else if (tokenTextEquals(mCursor.currentText(), QLatin1String("[")))
         result += readBalancedToken("[", "]");
     else {
         appendToken(result, mCursor.currentText());
         mCursor.advance();
         if ((result == QLatin1String("operator new") || result == QLatin1String("operator delete"))
-                && mCursor.currentText() == QLatin1String("[")) {
+                && tokenTextEquals(mCursor.currentText(), QLatin1String("["))) {
             result += readBalancedToken("[", "]");
         }
         if (result == QLatin1String("operator new") || result == QLatin1String("operator delete"))
             return result;
         while (!mCursor.atEnd()) {
             if (mCursor.current().kind != CppTokenizer::TokenKind::Identifier
-                    && mCursor.currentText() != QLatin1String("::") && mCursor.currentText() != QLatin1String("*")
-                    && mCursor.currentText() != QLatin1String("&") && mCursor.currentText() != QLatin1String("&&")) {
+                    && !tokenTextEquals(mCursor.currentText(), QLatin1String("::")) && !tokenTextEquals(mCursor.currentText(), QLatin1String("*"))
+                    && !tokenTextEquals(mCursor.currentText(), QLatin1String("&")) && !tokenTextEquals(mCursor.currentText(), QLatin1String("&&"))) {
                 break;
             }
             appendToken(result, mCursor.currentText());
             mCursor.advance();
-            if (mCursor.currentText() == QLatin1String("<"))
-                result += readBalancedToken("<", ">", true, true);
+            if (tokenTextEquals(mCursor.currentText(), QLatin1String("<")))
+                result += readBalancedToken("<", ">");
         }
     }
     return result;
@@ -1183,9 +1297,9 @@ bool CppDeclarationParser::parseTemplatePattern(
     pattern.qualifiedName = result.name.section('<', 0, 0);
     pattern.qualifiedNameText = result.name;
     mCursor.restore(nameStart);
-    while (!mCursor.atEnd() && mCursor.currentText() != QLatin1String("<"))
+    while (!mCursor.atEnd() && !tokenTextEquals(mCursor.currentText(), QLatin1String("<")))
         mCursor.advance();
-    bool success = mCursor.currentText() == QLatin1String("<") && parseTemplateArguments(pattern);
+    bool success = tokenTextEquals(mCursor.currentText(), QLatin1String("<")) && parseTemplateArguments(pattern);
     mCursor.restore(nameEnd);
     if (success)
         result.templatePattern = pattern;
@@ -1206,8 +1320,8 @@ QString CppDeclarationParser::parseQualifiedNameText()
             break;
         result += text;
         mCursor.advance();
-        if (mCursor.currentText() == QLatin1String("<"))
-            result += readBalancedToken("<", ">", true, true);
+        if (tokenTextEquals(mCursor.currentText(), QLatin1String("<")))
+            result += readBalancedToken("<", ">");
         if (mCursor.consume("::"))
             result += "::";
         else
@@ -1223,7 +1337,7 @@ QString CppDeclarationParser::normalizeParameterText(const TokenCursor::Checkpoi
 {
     changed = false;
     QString result;
-    auto isMemberAccess = [](const QString &text) {
+    auto isMemberAccess = [](QStringView text) {
         return text == QLatin1String(".") || text == QLatin1String("->") || text == QLatin1String("::");
     };
     mCursor.restore(start);
@@ -1235,24 +1349,25 @@ QString CppDeclarationParser::normalizeParameterText(const TokenCursor::Checkpoi
             first = false;
             continue;
         }
-        QString text = mCursor.currentText().toString();
+        QStringView text = mCursor.currentText();
         if (text == QLatin1String(">") || text == QLatin1String(">>")) {
-            appendToken(result, ">");
+            appendToken(result, QLatin1String(">"));
             mCursor.consumeGreater();
             first = false;
             continue;
         }
+        QString encoded;
         if (mCursor.current().kind == CppTokenizer::TokenKind::Identifier) {
-            QString encoded = normalizedTemplateParameter(text);
+            encoded = normalizedTemplateParameter(text);
             if (!encoded.isEmpty()) {
                 bool preserve = false;
                 bool uncertain = false;
                 if (!first) {
-                    QString previous = mCursor.peek(-1).text.toString();
+                    QStringView previous = mCursor.peek(-1).text;
                     preserve = isMemberAccess(previous) || previous == QLatin1String("~");
                     uncertain = previous == QLatin1String("operator");
                     if (previous == QLatin1String("template")) {
-                        QString previousPrevious = mCursor.peek(-2).text.toString();
+                        QStringView previousPrevious = mCursor.peek(-2).text;
                         if (isMemberAccess(previousPrevious) || previousPrevious == QLatin1String("~"))
                             preserve = true;
                         else
@@ -1261,9 +1376,9 @@ QString CppDeclarationParser::normalizeParameterText(const TokenCursor::Checkpoi
                     if (uncertain) {
                         qWarning().noquote() << QString(
                                 "Cannot normalize template parameter '%1' in %2 at %3:%4 (previous token '%5')")
-                                .arg(text, mCursor.current().fileName)
+                                .arg(text.toString(), mCursor.current().fileName)
                                 .arg(mCursor.current().position.line).arg(mCursor.current().position.column)
-                                .arg(previous);
+                                .arg(previous.toString());
                     }
                 }
                 if (!uncertain && !preserve) {
@@ -1282,42 +1397,42 @@ QString CppDeclarationParser::normalizeParameterText(const TokenCursor::Checkpoi
 
 QString CppDeclarationParser::readConsumedText(const TokenCursor::Checkpoint &start)
 {
-    TokenCursor::Checkpoint end = mCursor.checkpoint();
+    const TokenCursor::Checkpoint end = mCursor.checkpoint();
     QString result;
-
-    mCursor.restore(start);
-    while (mCursor.index() < end.index
-            || (mCursor.index() == end.index
-                && mCursor.gtHalfConsumed() < end.gtHalfConsumed)) {
-        QString text = mCursor.currentText().toString();
-        if (text == QLatin1String(">") || text == QLatin1String(">>")) {
-            appendToken(result, ">");
-            mCursor.consumeGreater();
+    int i = start.index;
+    int gt = start.gtHalfConsumed;
+    while (i < end.index || (i == end.index && gt < end.gtHalfConsumed)) {
+        if (gt > 0) {
+            appendToken(result, QLatin1String(">"));
+            ++i;
+            gt = 0;
+            continue;
+        }
+        const QStringView text = mCursor.tokenAt(i).text;
+        if (text == QLatin1String(">>")) {
+            if (i == end.index)
+                appendToken(result, QLatin1String(">"));
+            else
+                appendToken(result, text);
         } else {
             appendToken(result, text);
-            mCursor.advance();
         }
+        ++i;
     }
-    mCursor.restore(end);
     return result;
 }
 
-QString CppDeclarationParser::readBalancedToken(const QString &opening, const QString &closing,
-                                                bool useSourceText, bool requireNormalized)
+QString CppDeclarationParser::readBalancedToken(const char *opening, const char *closing,
+                                                bool buildText)
 {
-    Q_UNUSED(requireNormalized);
-    if (mCursor.atEnd() || mCursor.currentText() != opening)
+    if (mCursor.atEnd() || mCursor.currentText() != QLatin1String(opening))
         return QString();
 
-    if (opening == QLatin1String("<")) {
+    if (QLatin1String(opening) == QLatin1String("<")) {
         DeclarationProfileScope profileScope(declarationProfile.templateTextMs,
                                              declarationProfile.templateTextSelfNs);
 #ifdef REDPANDA_PARSER_DECLARATION_PROFILE
         ++declarationProfile.templateTextCalls;
-        if (useSourceText)
-            ++declarationProfile.sourceTextCalls;
-        else
-            ++declarationProfile.normalizedTextCalls;
 #endif
         TokenCursor::Checkpoint start = mCursor.checkpoint();
         QString result;
@@ -1336,26 +1451,32 @@ QString CppDeclarationParser::readBalancedToken(const QString &opening, const QS
                 break;
             }
             if (mCursor.current().matchingBracketIndex > mCursor.index()) {
-                result += readBalancedToken(text.toString(), text == QLatin1String("(") ? ")" : text == QLatin1String("[") ? "]" : "}");
+                result += readBalancedToken(
+                        text == QLatin1String("(") ? "(" : text == QLatin1String("[") ? "[" : "{",
+                        text == QLatin1String("(") ? ")" : text == QLatin1String("[") ? "]" : "}",
+                        buildText);
                 continue;
             }
             if (mCursor.current().kind == CppTokenizer::TokenKind::Operator) {
                 if (text == QLatin1String("<")) {
                     ++level;
-                    appendToken(result, text);
+                    if (buildText)
+                        appendToken(result, text);
                     mCursor.advance();
                     continue;
                 }
                 if (text == QLatin1String(">") || text == QLatin1String(">>")) {
                     mCursor.consumeGreater();
                     --level;
-                    appendToken(result, closing);
+                    if (buildText)
+                        appendToken(result, QLatin1String(closing));
                     if (level == 0)
-                        return result;
+                        return buildText ? result : QStringLiteral("<");
                     continue;
                 }
             }
-            appendToken(result, text);
+            if (buildText)
+                appendToken(result, text);
             mCursor.advance();
         }
         mCursor.restore(start);
@@ -1368,7 +1489,8 @@ QString CppDeclarationParser::readBalancedToken(const QString &opening, const QS
         QString result;
         while (!mCursor.atEnd()
                && mCursor.current().kind != CppTokenizer::TokenKind::FileBoundary) {
-            appendToken(result, mCursor.currentText());
+            if (buildText)
+                appendToken(result, mCursor.currentText());
             mCursor.advance();
         }
         return result;
@@ -1376,18 +1498,33 @@ QString CppDeclarationParser::readBalancedToken(const QString &opening, const QS
 
     QString result;
     while (!mCursor.atEnd() && mCursor.index() < target) {
-        appendToken(result, mCursor.currentText());
+        if (buildText)
+            appendToken(result, mCursor.currentText());
         mCursor.advance();
     }
     if (!mCursor.atEnd()
             && mCursor.current().kind != CppTokenizer::TokenKind::FileBoundary) {
-        appendToken(result, mCursor.currentText());
+        if (buildText)
+            appendToken(result, mCursor.currentText());
         mCursor.advance();
     }
     return result;
 }
 
-QString CppDeclarationParser::readUntilDelimiter(const QSet<QString> &delimiters,
+namespace {
+
+bool containsExprDelimiter(std::initializer_list<const char *> delimiters, QStringView text)
+{
+    for (const char *d : delimiters) {
+        if (tokenTextEquals(text, QLatin1String(d)))
+            return true;
+    }
+    return false;
+}
+
+} // namespace
+
+QString CppDeclarationParser::readUntilDelimiter(std::initializer_list<const char *> delimiters,
                                                   DeclaratorInfo *declarator)
 {
     TokenCursor::Checkpoint start = mCursor.checkpoint();
@@ -1397,7 +1534,7 @@ QString CppDeclarationParser::readUntilDelimiter(const QSet<QString> &delimiters
     return readConsumedText(start);
 }
 
-void CppDeclarationParser::parseExpression(DeclarationInfo &result, const QSet<QString> &delimiters)
+void CppDeclarationParser::parseExpression(DeclarationInfo &result, std::initializer_list<const char *> delimiters)
 {
     DeclaratorInfo expression;
     skipExpression(delimiters, &expression);
@@ -1432,11 +1569,11 @@ CppTokenizer::TokenList readLambdaReturnExpression(TokenCursor cursor)
         return {};
     cursor.advance();
     while (!cursor.atEnd() && cursor.index() < bodyEnd) {
-        if (cursor.currentText() == QLatin1String("return")) {
+        if (tokenTextEquals(cursor.currentText(), QLatin1String("return"))) {
             cursor.advance();
             CppTokenizer::TokenList result;
             while (!cursor.atEnd() && cursor.index() < bodyEnd
-                   && cursor.currentText() != QLatin1String(";")) {
+                   && !tokenTextEquals(cursor.currentText(), QLatin1String(";"))) {
                 int expressionEnd = cursor.current().matchingBracketIndex;
                 if (expressionEnd > cursor.index()) {
                     while (!cursor.atEnd() && cursor.index() <= expressionEnd) {
@@ -1468,13 +1605,13 @@ bool CppDeclarationParser::parseLambda(LambdaInfo &result)
     result = LambdaInfo();
     result.command = mSyntheticNameGenerator() + "_lambda";
     result.range.start = mCursor.current().position;
-    if (mCursor.currentText() != QLatin1String("[")
+    if (!tokenTextEquals(mCursor.currentText(), QLatin1String("["))
             || mCursor.current().matchingBracketIndex <= mCursor.index()) {
         return false;
     }
     skipBalancedToken();
 
-    if (mCursor.currentText() == QLatin1String("(")) {
+    if (tokenTextEquals(mCursor.currentText(), QLatin1String("("))) {
         mCursor.advance();
         if (!mCursor.consume(")")) {
             while (!mCursor.atEnd()) {
@@ -1513,7 +1650,7 @@ bool CppDeclarationParser::parseLambda(LambdaInfo &result)
             return false;
         }
         result.returnType = specifiers.type;
-        if (mCursor.currentText() != QLatin1String("{")) {
+        if (!tokenTextEquals(mCursor.currentText(), QLatin1String("{"))) {
             DeclaratorInfo abstractDeclarator;
             if (!parseDeclarator(abstractDeclarator)) {
                 mCursor.restore(start);
@@ -1523,7 +1660,7 @@ bool CppDeclarationParser::parseLambda(LambdaInfo &result)
         }
         result.hasTrailingReturnType = true;
     }
-    if (mCursor.currentText() != QLatin1String("{")) {
+    if (!tokenTextEquals(mCursor.currentText(), QLatin1String("{"))) {
         mCursor.restore(start);
         return false;
     }
@@ -1542,21 +1679,21 @@ bool CppDeclarationParser::parseLambda(LambdaInfo &result)
     return true;
 }
 
-void CppDeclarationParser::skipExpression(const QSet<QString> &delimiters,
+void CppDeclarationParser::skipExpression(std::initializer_list<const char *> delimiters,
                                           DeclaratorInfo *declarator)
 {
-    while (!mCursor.atEnd() && !delimiters.contains(mCursor.currentText().toString())) {
-        if (declarator && mCursor.currentText() == QLatin1String("[")) {
+    while (!mCursor.atEnd() && !containsExprDelimiter(delimiters, mCursor.currentText())) {
+        if (declarator && tokenTextEquals(mCursor.currentText(), QLatin1String("["))) {
             auto lambda = std::make_shared<LambdaInfo>();
             if (parseLambda(*lambda)) {
                 declarator->lambdas.append(lambda);
                 continue;
             }
         }
-        if (mCursor.currentText() == QLatin1String("(") && mCursor.current().matchingBracketIndex > mCursor.index()) {
+        if (tokenTextEquals(mCursor.currentText(), QLatin1String("(")) && mCursor.current().matchingBracketIndex > mCursor.index()) {
             mCursor.advance();
             skipExpression({")"}, declarator);
-            if (mCursor.currentText() == QLatin1String(")"))
+            if (tokenTextEquals(mCursor.currentText(), QLatin1String(")")))
                 mCursor.advance();
             continue;
         }
@@ -1564,7 +1701,7 @@ void CppDeclarationParser::skipExpression(const QSet<QString> &delimiters,
             skipBalancedToken();
             continue;
         }
-        if (mCursor.currentText() == QLatin1String("<")
+        if (tokenTextEquals(mCursor.currentText(), QLatin1String("<"))
                 && mCursor.peek(-1).kind == CppTokenizer::TokenKind::Identifier) {
             TokenCursor::Checkpoint templateStart = mCursor.checkpoint();
             if (skipTemplateArguments())
@@ -1598,9 +1735,9 @@ void CppDeclarationParser::skipTemplateRequiresClause()
         if (expectOperand) {
             if (text == QLatin1String("requires")) {
                 mCursor.advance();
-                if (mCursor.currentText() == QLatin1String("("))
+                if (tokenTextEquals(mCursor.currentText(), QLatin1String("(")))
                     skipBalancedToken();
-                if (mCursor.currentText() == QLatin1String("{"))
+                if (tokenTextEquals(mCursor.currentText(), QLatin1String("{")))
                     skipBalancedToken();
                 expectOperand = false;
                 continue;
@@ -1707,7 +1844,7 @@ void CppDeclarationParser::readNoexcept(NoexceptKind &kind, QString &expression)
 {
     kind = NoexceptKind::Always;
     expression.clear();
-    if (mCursor.currentText() != QLatin1String("("))
+    if (!tokenTextEquals(mCursor.currentText(), QLatin1String("(")))
         return;
     TokenCursor::Checkpoint start = mCursor.checkpoint();
     skipBalancedToken();
@@ -1722,7 +1859,7 @@ void CppDeclarationParser::applyTrailingReturn(TypeDerivation &function)
     TypeInfo trailing;
     if (!parseTypeName(trailing))
         return;
-    if (mCursor.currentText() == QLatin1String("{")) {
+    if (tokenTextEquals(mCursor.currentText(), QLatin1String("{"))) {
         function.trailingReturnType = trailing.toString();
         return;
     }

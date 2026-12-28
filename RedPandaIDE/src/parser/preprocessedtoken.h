@@ -23,6 +23,31 @@
 
 #include "cpptokenizer.h"
 
+enum class CppKeyword : quint8 {
+    None = 0,
+    Alignas, Alignof, And, AndEq, Asm, Auto,
+    AtomicCancel, AtomicCommit, AtomicNoexcept, Bitand, Bitor, Bool,
+    Break, Case, Catch, Char, Char8T, Char16T,
+    Char32T, Class, Compl, Concept, Const, ConstCast,
+    Consteval, Constexpr, Constinit, Continue, CoAwait, CoReturn,
+    CoYield, Decltype, Default, Delete, Do, Double,
+    DynamicCast, Else, Enum, Explicit, Export, Extern,
+    False, Float, For, Friend, Goto, If,
+    Inline, Int, Long, Mutable, Namespace, New,
+    Noexcept, Not, NotEq, Nullptr, Operator, Or,
+    OrEq, Private, Protected, Public, Reflexpr, Register,
+    ReinterpretCast, Requires, Return, Short, Signed, Sizeof,
+    Static, StaticAssert, StaticCast, Struct, Switch, Template,
+    This, ThreadLocal, Throw, True, Try, Typedef,
+    Typeid, Typename, Union, Unsigned, Using, Virtual,
+    Void, Volatile, WcharT, While, Xor, XorEq,
+    PragmaKeyword, GnuInline, GnuInlineAlt, ForceInlineMs, GnuVolatile, MsCdecl,
+    MsStdcall, MsThiscall, MsFastcall, MsVectorcall, MsUnaligned, GnuRestrict,
+    GnuRestrictAlt, MsPtr64, GnuTypeof, GnuTypeofAlt, ComplexExt, GnuComplexAlt,
+    GnuInt128, GnuFloat128, GnuExtension, GnuAttribute, GnuAttributeAlt, GnuAsm,
+    Count
+};
+
 inline quint32 hashIdentifierText(QStringView view)
 {
     return static_cast<quint32>(qHashBits(view.data(), static_cast<size_t>(view.size()) * sizeof(QChar)));
@@ -33,12 +58,72 @@ struct PreprocessedToken {
     QStringView text;
     QString fileName;
     SourcePosition position;
+    // Pairs (), [] and {} (stores the matching token index on either side), not only [].
+    // '<' and '>' are never paired here. Unmatched opening tokens point to the next
+    // FileBoundary (or token count); unmatched closing tokens stay -1.
     int matchingBracketIndex = -1;
     QStringView leadingSpace;
     bool atBol = false;
     bool noExpand = false;
+    // Non-None only when kind == TokenKind::Identifier and text is a known keyword.
+    CppKeyword keyword = CppKeyword::None;
     quint32 identifierHash = 0;
 };
+
+#if QT_POINTER_SIZE == 8 && QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
+static_assert(sizeof(PreprocessedToken) == 72, "keyword should fit in PreprocessedToken padding");
+#endif
+
+struct CppKeywordSlot {
+    quint32 hash = 0;
+    const char *name = nullptr;
+    CppKeyword keyword = CppKeyword::None;
+    int length = 0;
+};
+
+struct CppKeywordTable {
+    CppKeywordSlot entries[512];
+};
+
+CppKeywordTable makeCppKeywordTable();
+
+template <typename Left, typename Right>
+inline bool tokenTextEquals(const Left &lhs, const Right &rhs) noexcept
+{
+    const qsizetype n = lhs.size();
+    if (n != rhs.size())
+        return false;
+    for (qsizetype i = 0; i < n; ++i)
+        if (lhs.at(i).unicode() != rhs.at(i).unicode())
+            return false;
+    return true;
+}
+
+template <typename Left, typename Right>
+inline int compareTokenText(const Left &lhs, const Right &rhs) noexcept
+{
+    const qsizetype n = qMin(qsizetype(lhs.size()), qsizetype(rhs.size()));
+    for (qsizetype i = 0; i < n; ++i) {
+        const int diff = int(lhs.at(i).unicode()) - int(rhs.at(i).unicode());
+        if (diff != 0)
+            return diff;
+    }
+    return int(lhs.size()) - int(rhs.size());
+}
+
+inline CppKeyword lookupCppKeyword(quint32 identifierHash, QStringView text)
+{
+    static const CppKeywordTable table = makeCppKeywordTable();
+    int pos = static_cast<int>(identifierHash & 511);
+    while (table.entries[pos].keyword != CppKeyword::None) {
+        const CppKeywordSlot &slot = table.entries[pos];
+        if (slot.hash == identifierHash
+                && tokenTextEquals(text, QLatin1String(slot.name, slot.length)))
+            return slot.keyword;
+        pos = (pos + 1) & 511;
+    }
+    return CppKeyword::None;
+}
 
 struct TokenCheckpoint {
     int index = -1;
@@ -81,6 +166,7 @@ public:
     int gtHalfConsumed() const { return mGtHalfConsumed; }
     TokenCursor subCursor(Checkpoint start, Checkpoint end) const;
     const PreprocessedToken &current() const { return (mIndex < 0 || atEnd()) ? fileEndToken() : mTokens->at(mIndex); }
+    const PreprocessedToken &tokenAt(int index) const { return mTokens->at(index); }
     const PreprocessedToken &peek(int offset = 1) const
     {
         const int target = mIndex + offset;
@@ -121,9 +207,9 @@ private:
     template <typename TextLike>
     bool consumeImpl(const TextLike &text)
     {
-        if (text == QLatin1String(">"))
+        if (text.size() == 1 && text.at(0).unicode() == '>')
             return consumeGreater();
-        if (atEnd() || currentText() != text)
+        if (atEnd() || !tokenTextEquals(currentText(), text))
             return false;
         advance();
         return true;
@@ -147,6 +233,10 @@ inline QVector<PreprocessedToken> toTokenList(const CppTokenizer::TokenList &tok
         u.fileName = t.fileName;
         u.position = t.position;
         u.matchingBracketIndex = t.matchingBracketIndex;
+        if (u.kind == CppTokenizer::TokenKind::Identifier) {
+            u.identifierHash = hashIdentifierText(u.text);
+            u.keyword = lookupCppKeyword(u.identifierHash, u.text);
+        }
         result.append(u);
     }
     return result;

@@ -114,6 +114,42 @@ inline uint qHash(const ResolvedTypeKey &key, uint seed = 0) noexcept
     return result;
 }
 
+struct BindingFrameCacheKey {
+    const void *declaration = nullptr;
+    const void *lexicalParent = nullptr;
+    QString instanceText;
+
+    bool operator==(const BindingFrameCacheKey &other) const
+    {
+        return declaration == other.declaration
+                && lexicalParent == other.lexicalParent
+                && instanceText == other.instanceText;
+    }
+};
+
+inline uint qHash(const BindingFrameCacheKey &key, uint seed = 0) noexcept
+{
+    return qHash(key.instanceText, seed) ^ qHash(reinterpret_cast<quintptr>(key.declaration), seed)
+            ^ qHash(reinterpret_cast<quintptr>(key.lexicalParent), seed);
+}
+
+struct ResolvingTypeGuardKey {
+    QString type;
+    const void *context = nullptr;
+    const void *owner = nullptr;
+
+    bool operator==(const ResolvingTypeGuardKey &other) const
+    {
+        return context == other.context && owner == other.owner && type == other.type;
+    }
+};
+
+inline uint qHash(const ResolvingTypeGuardKey &key, uint seed = 0) noexcept
+{
+    return qHash(key.type, seed) ^ qHash(reinterpret_cast<quintptr>(key.context), seed)
+            ^ qHash(reinterpret_cast<quintptr>(key.owner), seed);
+}
+
 struct CallResolution {
     PStatement statement;
     PTemplateBindingFrame bindings;
@@ -175,8 +211,9 @@ public:
     struct EvaluationContext {
         EvaluationContext();
         CacheLevels caches = CacheLevel::All;
+        bool trivialityIncomplete = false;
         QSet<QString> aliases;
-        QSet<QString> resolvingTypes;
+        QSet<ResolvingTypeGuardKey> resolvingTypes;
         QSet<QString> resolvingConstraints;
         std::shared_ptr<QHash<QString, TypeInfo>> parsedTypeTexts =
                 std::make_shared<QHash<QString, TypeInfo>>();
@@ -184,8 +221,8 @@ public:
                 std::make_shared<QHash<QString, ParsedTypeName>>();
         std::shared_ptr<QHash<QString, ParsedTypeName>> parsedTypePatterns =
                 std::make_shared<QHash<QString, ParsedTypeName>>();
-        std::shared_ptr<QHash<QString, PTemplateBindingFrame>> bindingFrames =
-                std::make_shared<QHash<QString, PTemplateBindingFrame>>();
+        std::shared_ptr<QHash<BindingFrameCacheKey, PTemplateBindingFrame>> bindingFrames =
+                std::make_shared<QHash<BindingFrameCacheKey, PTemplateBindingFrame>>();
         std::shared_ptr<QHash<QString, ClassInstance>> selectedSpecializations =
                 std::make_shared<QHash<QString, ClassInstance>>();
         std::shared_ptr<QHash<ResolvedTypeKey, ClassInstance>> resolvedTypes =
@@ -270,6 +307,7 @@ public:
 private:
     friend class CppParser;
     friend class TestCppTypeResolver;
+    friend class TestCppParserStandardLibrary;
 
     struct MemberResolution {
         PStatement statement;
@@ -385,6 +423,84 @@ private:
             const TypeInfo &target, const QVector<TypeInfo> &arguments,
             const PStatement &context, const PTemplateBindingFrame &bindings,
             EvaluationContext &evaluation) const;
+
+    struct TrivialityClassParts {
+        QVector<std::pair<TypeInfo, bool>> bases;
+        QVector<std::pair<TypeInfo, bool>> members;
+        bool hasVirtualFunctions = false;
+        bool hasVirtualBase = false;
+    };
+    bool isTrivialityScalarType(const TypeInfo &type, const PStatement &context) const;
+    bool isTrivialitySelfType(const TypeInfo &paramType, const PStatement &clsDecl) const;
+    PStatement trivialityClassDeclaration(const TypeInfo &type, const PStatement &context,
+                                          const PTemplateBindingFrame &outerBindings,
+                                          PTemplateBindingFrame &classBindings,
+                                          EvaluationContext &evaluation,
+                                          TypeInfo *resolvedType = nullptr) const;
+    TypeInfo resolveTrivialityMemberParam(const TypeInfo &rawParam, const TypeInfo &selfType,
+                                          const PStatement &clsDecl,
+                                          const PTemplateBindingFrame &classBindings,
+                                          EvaluationContext &evaluation) const;
+    bool fillTrivialityClassParts(const PStatement &clsDecl, const PTemplateBindingFrame &classBindings,
+                                  const PStatement &context, EvaluationContext &evaluation,
+                                  TrivialityClassParts &parts,
+                                  QSet<const AbstractStatement *> &baseVisited) const;
+    bool isAbstractTrivialityClass(const PStatement &clsDecl, const PStatement &context,
+                                   const PTemplateBindingFrame &classBindings,
+                                   EvaluationContext &evaluation) const;
+    ArgumentConversion parameterConversionForTriviality(
+            const TypeInfo &parameter, const TypeInfo &argument,
+            const PTemplateBindingFrame &bindings, const PStatement &context,
+            EvaluationContext &evaluation) const;
+    bool hasTrivialDestructorProperty(const TypeInfo &type, const PStatement &context,
+                                      const PTemplateBindingFrame &bindings,
+                                      QSet<const AbstractStatement *> &visited,
+                                      EvaluationContext &evaluation) const;
+    bool hasNonDeletedTrivialDestructor(const TypeInfo &type, const PStatement &context,
+                                        const PTemplateBindingFrame &bindings,
+                                        EvaluationContext &evaluation) const;
+    bool hasTrivialCopyMoveCtorProperty(const TypeInfo &type, bool moveOperation,
+                                        const PStatement &context,
+                                        const PTemplateBindingFrame &bindings,
+                                        QSet<const AbstractStatement *> &visited,
+                                        EvaluationContext &evaluation) const;
+    bool hasTrivialCopyMoveAssignProperty(const TypeInfo &type, bool moveOperation,
+                                          const PStatement &context,
+                                          const PTemplateBindingFrame &bindings,
+                                          QSet<const AbstractStatement *> &visited,
+                                          EvaluationContext &evaluation) const;
+    bool hasNonDeletedTrivialDefaultCtor(const TypeInfo &type, bool asNonStaticMember,
+                                         const PStatement &context,
+                                         const PTemplateBindingFrame &bindings,
+                                         QSet<const AbstractStatement *> &visited,
+                                         EvaluationContext &evaluation) const;
+    bool implicitAssignmentDeleted(const TypeInfo &type, bool moveOperation,
+                                   const PStatement &context,
+                                   const PTemplateBindingFrame &bindings,
+                                   QSet<const AbstractStatement *> &visited,
+                                   EvaluationContext &evaluation) const;
+    bool typeNeedsUserConversionCall(const TypeInfo &from, const TypeInfo &parameter,
+                                     const PStatement &context,
+                                     const PTemplateBindingFrame &bindings,
+                                     EvaluationContext &evaluation) const;
+    bool isTriviallyCopyableType(const TypeInfo &type, const PStatement &context,
+                                 const PTemplateBindingFrame &bindings,
+                                 EvaluationContext &evaluation) const;
+    bool isTriviallyConstructibleType(const TypeInfo &target, const QVector<TypeInfo> &arguments,
+                                      const PStatement &context,
+                                      const PTemplateBindingFrame &bindings,
+                                      EvaluationContext &evaluation) const;
+    bool isAssignableType(const TypeInfo &to, const TypeInfo &from,
+                         const PStatement &context,
+                         const PTemplateBindingFrame &bindings,
+                         EvaluationContext &evaluation) const;
+    bool isTriviallyAssignableType(const TypeInfo &to, const TypeInfo &from,
+                                   const PStatement &context,
+                                   const PTemplateBindingFrame &bindings,
+                                   EvaluationContext &evaluation) const;
+    bool isTriviallyDestructibleType(const TypeInfo &type, const PStatement &context,
+                                     const PTemplateBindingFrame &bindings,
+                                     EvaluationContext &evaluation) const;
     TypeInfo traitMemberType(const ClassInstance &instance, const QString &memberName,
                              EvaluationContext &evaluation) const;
     const TemplateArgument *findBinding(const PTemplateBindingFrame &bindings,

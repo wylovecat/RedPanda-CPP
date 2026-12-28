@@ -107,16 +107,25 @@ bool isDeductionGuide(const DeclarationInfo &declaration, const DeclaratorInfo &
 
 QString renderParameterList(const TypeDerivation &function, bool includeNames)
 {
-    QStringList parameters;
+    QString result = QLatin1String("(");
+    bool first = true;
     for (const ParameterInfo &parameter : function.parameters) {
-        QString text = parameter.toString(includeNames);
-        if (includeNames && !parameter.defaultArgumentText.isEmpty())
-            text += " = " + parameter.defaultArgumentText;
-        parameters.append(text);
+        if (!first)
+            result += QLatin1Char(',');
+        first = false;
+        result += parameter.toString(includeNames);
+        if (includeNames && !parameter.defaultArgumentText.isEmpty()) {
+            result += QLatin1String(" = ");
+            result += parameter.defaultArgumentText;
+        }
     }
-    if (function.functionProperties.testFlag(FunctionProperty::Variadic))
-        parameters.append("...");
-    return "(" + parameters.join(",") + ")";
+    if (function.functionProperties.testFlag(FunctionProperty::Variadic)) {
+        if (!first)
+            result += QLatin1Char(',');
+        result += QLatin1String("...");
+    }
+    result += QLatin1Char(')');
+    return result;
 }
 
 QString renderParameters(const TypeDerivation &function, bool includeNames)
@@ -405,10 +414,10 @@ QList<PStatement> CppStatementBuilder::doFindDeclarationRemainder(
     if (target != statement)
         return target ? doFindDeclarationRemainder(target, parts) : result;
     if (parts.count() == 1) {
-        const auto candidates = mModel.childrenStatements(statement->parentScope).values(
-                    statement->command);
-        for (const PStatement &candidate : candidates) {
-            PStatement resolved = resolveInlineAlias(candidate);
+        const StatementMap &children = mModel.childrenStatements(statement->parentScope);
+        const auto range = children.equal_range(statement->command);
+        for (auto it = range.first; it != range.second; ++it) {
+            PStatement resolved = resolveInlineAlias(it.value());
             if (resolved)
                 result.append(resolved);
         }
@@ -425,9 +434,10 @@ QList<PStatement> CppStatementBuilder::doFindDeclarationRemainder(
     for (int i = 1; !current.isEmpty() && i < parts.count(); ++i) {
         QList<PStatement> next;
         for (const PStatement &scope : current) {
-            const auto candidates = mModel.childrenStatements(scope).values(parts[i]);
-            for (const PStatement &candidate : candidates) {
-                PStatement resolved = resolveInlineAlias(candidate);
+            const StatementMap &children = mModel.childrenStatements(scope);
+            const auto range = children.equal_range(parts[i]);
+            for (auto it = range.first; it != range.second; ++it) {
+                PStatement resolved = resolveInlineAlias(it.value());
                 if (resolved)
                     next.append(resolved);
             }
@@ -447,10 +457,21 @@ QList<PStatement> CppStatementBuilder::doFindStatements(const QString &qualified
         return {};
 
     QList<PStatement> result;
-    const auto candidates = mModel.childrenStatements().values(parts.first());
-    for (const PStatement &candidate : candidates) {
-        if (candidate)
+    const StatementMap &globalChildren = mModel.childrenStatements();
+    const auto range = globalChildren.equal_range(parts.first());
+    for (auto it = range.first; it != range.second; ++it) {
+        const PStatement &candidate = it.value();
+        if (!candidate)
+            continue;
+        if (parts.count() == 1) {
+            const QList<PStatement> matches = doFindDeclarationRemainder(candidate, parts);
+            for (const PStatement &match : matches) {
+                if (!result.contains(match))
+                    result.append(match);
+            }
+        } else {
             result += doFindDeclarationRemainder(candidate, parts);
+        }
     }
     return result;
 }
@@ -460,22 +481,22 @@ PStatement CppStatementBuilder::doFindDeclarationToMerge(
 {
     QList<PStatement> candidates;
     if (context.scope == StatementScope::Local) {
-        const auto directCandidates = mModel.childrenStatements(context.parentScope).values(
-                    candidate->command);
-        for (const PStatement &existing : directCandidates) {
-            if (existing)
-                candidates.append(existing);
+        const StatementMap &children = mModel.childrenStatements(context.parentScope);
+        const auto range = children.equal_range(candidate->command);
+        for (auto it = range.first; it != range.second; ++it) {
+            if (it.value())
+                candidates.append(it.value());
         }
     } else {
         candidates = doFindStatements(candidate->fullName);
     }
 
+    const auto candidateNormal = std::dynamic_pointer_cast<Statement>(candidate);
     for (const PStatement &existing : candidates) {
         if (existing->fullName != candidate->fullName || existing->kind != candidate->kind)
             continue;
         if (candidate->kind != StatementKind::Namespace) {
             auto existingNormal = std::dynamic_pointer_cast<Statement>(existing);
-            auto candidateNormal = std::dynamic_pointer_cast<Statement>(candidate);
             if (existingNormal->normalizedArgs != candidateNormal->normalizedArgs
                     || !sameRequiresClause(existingNormal->templateRequiresClause,
                                            candidateNormal->templateRequiresClause)
@@ -520,6 +541,10 @@ PStatement CppStatementBuilder::mergeDeclaration(const PStatement &candidate,
         existingStatement->trailingReturnType = candidateStatement->trailingReturnType;
     if (!candidateStatement->baseClasses.isEmpty())
         existingStatement->baseClasses = candidateStatement->baseClasses;
+    if (candidateStatement->properties.testFlag(StatementProperty::PureVirtual))
+        existingStatement->properties.setFlag(StatementProperty::PureVirtual);
+    if (candidateStatement->properties.testFlag(StatementProperty::HasDefaultInitializer))
+        existingStatement->properties.setFlag(StatementProperty::HasDefaultInitializer);
 
     bool useCandidate = statementHasDefinition(candidate) || !hadDefinition;
     QVector<TemplateParameterInfo> merged = useCandidate
@@ -527,22 +552,24 @@ PStatement CppStatementBuilder::mergeDeclaration(const PStatement &candidate,
     QVector<QString> inherited(merged.count());
     int count = qMin(qMin(existingStatement->templateParameters.count(),
                           candidateStatement->templateParameters.count()), merged.count());
+    QHash<QString, QString> previousNames;
+    QHash<QString, QString> candidateNames;
+    for (int j = 0; j < count; ++j) {
+        const QString &newName = merged[j].name;
+        const QString &oldPrevName = existingStatement->templateParameters[j].name;
+        if (!oldPrevName.isEmpty() && !newName.isEmpty() && oldPrevName != newName)
+            previousNames.insert(oldPrevName, newName);
+        const QString &oldCandName = candidateStatement->templateParameters[j].name;
+        if (!oldCandName.isEmpty() && !newName.isEmpty() && oldCandName != newName)
+            candidateNames.insert(oldCandName, newName);
+    }
     for (int i = 0; i < count; ++i) {
-        QHash<QString, QString> previousNames;
-        for (int j = 0; j < count; ++j) {
-            const QString &oldName = existingStatement->templateParameters[j].name;
-            const QString &newName = merged[j].name;
-            if (!oldName.isEmpty() && !newName.isEmpty() && oldName != newName)
-                previousNames.insert(oldName, newName);
+        if (merged[i].name.isEmpty()) {
+            if (!existingStatement->templateParameters[i].name.isEmpty())
+                merged[i].name = existingStatement->templateParameters[i].name;
+            else
+                merged[i].name = candidateStatement->templateParameters[i].name;
         }
-        QHash<QString, QString> candidateNames;
-        for (int j = 0; j < count; ++j) {
-            const QString &oldName = candidateStatement->templateParameters[j].name;
-            const QString &newName = merged[j].name;
-            if (!oldName.isEmpty() && !newName.isEmpty() && oldName != newName)
-                candidateNames.insert(oldName, newName);
-        }
-
         QString previousDefault;
         if (i < existingStatement->inheritedDefaultArgumentTexts.count()
                 && !existingStatement->inheritedDefaultArgumentTexts[i].isEmpty()) {
@@ -619,7 +646,8 @@ QList<std::weak_ptr<AbstractStatement>> CppStatementBuilder::build(
         childContext.parentScope = block;
         childContext.scope = StatementScope::Local;
         childContext.accessibility = StatementAccessibility::None;
-        if (!declaration.rangeExpression.isEmpty()) {
+        if (declaration.rangeExpressionTokens.isValid()
+                && declaration.rangeExpressionTokens.start < declaration.rangeExpressionTokens.end) {
             for (const DeclaratorInfo &declarator : declaration.declarators) {
                 PStatement variable = createStatement(declaration, declarator, childContext,
                                                       StatementKind::LocalVariable);
@@ -905,6 +933,13 @@ PStatement CppStatementBuilder::createStatement(const DeclarationInfo &declarati
                                   declaration.specifiers.properties.testFlag(DeclSpecifierProperty::Constexpr));
     statement->properties.setFlag(StatementProperty::InProject, context.inProject);
     statement->properties.setFlag(StatementProperty::InSystemHeader, context.inSystemHeader);
+    statement->properties.setFlag(StatementProperty::PureVirtual, declarator.pureVirtual);
+    statement->properties.setFlag(StatementProperty::HasDefaultInitializer,
+                                  kind == StatementKind::Variable
+                                  && !statement->properties.testFlag(StatementProperty::Static)
+                                  && declarator.initializerPosition.isValid()
+                                  && context.parentScope
+                                  && context.parentScope->kind == StatementKind::Class);
 
     if (kind == StatementKind::Namespace) {
         auto nameSpace = std::dynamic_pointer_cast<NamespaceStatement>(statement);
@@ -944,17 +979,17 @@ PStatement CppStatementBuilder::createStatement(const DeclarationInfo &declarati
     normalStatement->definitionKind = declarator.definitionKind;
     normalStatement->baseClasses = declaration.baseClasses;
     normalStatement->typeInfo = declaration.specifiers.type;
-    std::dynamic_pointer_cast<Statement>(statement)->typeInfo.derivations += declarator.derivations;
+    normalStatement->typeInfo.derivations += declarator.derivations;
     if (isFunction(declarator)) {
         const TypeDerivation function = declarator.derivations.first();
         normalStatement->requiresClause = function.requiresClause;
         normalStatement->noexceptKind = function.noexceptKind;
         normalStatement->noexceptExpression = function.noexceptExpression;
         normalStatement->trailingReturnType = function.trailingReturnType;
-        std::dynamic_pointer_cast<Statement>(statement)->typeInfo.derivations.removeFirst();
-        std::dynamic_pointer_cast<Statement>(statement)->parameters = function.parameters;
-        std::dynamic_pointer_cast<Statement>(statement)->args = renderParameterList(function, true);
-        std::dynamic_pointer_cast<Statement>(statement)->normalizedArgs = function.normalizedArgs.isEmpty()
+        normalStatement->typeInfo.derivations.removeFirst();
+        normalStatement->parameters = function.parameters;
+        normalStatement->args = renderParameterList(function, true);
+        normalStatement->normalizedArgs = function.normalizedArgs.isEmpty()
                 ? renderNormalizedParameters(function, declaration.templateParameters)
                 : function.normalizedArgs;
         statement->properties.setFlag(StatementProperty::Override,
@@ -970,18 +1005,18 @@ PStatement CppStatementBuilder::createStatement(const DeclarationInfo &declarati
         statement->properties.setFlag(StatementProperty::RvalueReference,
                                       function.refQualifier == ReferenceQualifier::Rvalue);
         if (!function.trailingReturnType.isEmpty()
-                && std::dynamic_pointer_cast<Statement>(statement)->typeInfo.qualifiedName == "auto") {
-            std::dynamic_pointer_cast<Statement>(statement)->typeInfo.qualifiedName = function.trailingReturnType;
-            std::dynamic_pointer_cast<Statement>(statement)->typeInfo.qualifiedNameText = function.trailingReturnType;
+                && normalStatement->typeInfo.qualifiedName == "auto") {
+            normalStatement->typeInfo.qualifiedName = function.trailingReturnType;
+            normalStatement->typeInfo.qualifiedNameText = function.trailingReturnType;
         }
     } else {
         for (const TypeDerivation &derivation : declarator.derivations) {
             if (derivation.kind == TypeDerivationKind::Function) {
                 bool empty = derivation.parameters.isEmpty()
                         && !derivation.functionProperties.testFlag(FunctionProperty::Variadic);
-                std::dynamic_pointer_cast<Statement>(statement)->parameters = derivation.parameters;
-                std::dynamic_pointer_cast<Statement>(statement)->args += empty ? "( )" : renderParameterList(derivation, true);
-                std::dynamic_pointer_cast<Statement>(statement)->normalizedArgs += empty
+                normalStatement->parameters = derivation.parameters;
+                normalStatement->args += empty ? "( )" : renderParameterList(derivation, true);
+                normalStatement->normalizedArgs += empty
                         ? "( )" : derivation.normalizedArgs.isEmpty()
                           ? renderNormalizedParameters(derivation, declaration.templateParameters)
                           : derivation.normalizedArgs;
@@ -989,7 +1024,7 @@ PStatement CppStatementBuilder::createStatement(const DeclarationInfo &declarati
                 statement->properties.setFlag(StatementProperty::Variadic,
                                               derivation.functionProperties.testFlag(FunctionProperty::Variadic));
             } else if (derivation.kind == TypeDerivationKind::Array) {
-                std::dynamic_pointer_cast<Statement>(statement)->args += derivation.text;
+                normalStatement->args += derivation.text;
             }
         }
     }
@@ -1026,7 +1061,7 @@ PStatement CppStatementBuilder::createStatement(const DeclarationInfo &declarati
                             ? (u.matchingBracketIndex - sliceStart) : -1;
                     slice.append(std::move(t));
                 }
-                evaluated = mExpressionEvaluator.evaluate(slice, {0, slice.size()},
+                evaluated = mExpressionEvaluator.evaluate(slice, {0, (int)slice.size()},
                                                           evaluationContext, &evaluation);
             } else {
                 evaluated = mExpressionEvaluator.evaluate(*mTokenizer, expressionTokens,
@@ -1043,7 +1078,7 @@ PStatement CppStatementBuilder::createStatement(const DeclarationInfo &declarati
                                                 : mTypeOperations.rangeValue(initializerType,
                                                                              &evaluation);
                 }
-                std::dynamic_pointer_cast<Statement>(statement)->typeInfo = deduceAutoType(initializerType, declarator,
+                normalStatement->typeInfo = deduceAutoType(initializerType, declarator,
                                                      declaration.specifiers);
             }
         }
@@ -1084,7 +1119,7 @@ PStatement CppStatementBuilder::createStatement(const DeclarationInfo &declarati
         normalStatement->value = declarator.initializerText;
     }
     if (kind == StatementKind::Alias || kind == StatementKind::NamespaceAlias)
-        std::dynamic_pointer_cast<Statement>(statement)->value = declaration.specifiers.type.toString();
+        normalStatement->value = declaration.specifiers.type.toString();
     if (kind == StatementKind::OverloadedOperator || kind == StatementKind::LiteralOperator)
         statement->properties.setFlag(StatementProperty::OperatorOverloading);
     return statement;
@@ -1202,8 +1237,7 @@ void CppStatementBuilder::createInlineAliasesForChildren(
 {
     StatementBuildContext childContext = context;
     childContext.parentScope = nameSpace;
-    const auto children = mModel.childrenStatements(nameSpace).values();
-    for (const PStatement &child : children) {
+    for (const PStatement &child : mModel.childrenStatements(nameSpace)) {
         if (child)
             createInlineAliases(child, childContext);
     }
@@ -1255,8 +1289,10 @@ QList<std::weak_ptr<AbstractStatement>> CppStatementBuilder::buildNamespace(
         declarator.globallyQualified = false;
         PStatement statement;
         if (!part.isEmpty()) {
-            const auto candidates = mModel.childrenStatements(current.parentScope).values(part);
-            for (const PStatement &candidate : candidates) {
+            const StatementMap &children = mModel.childrenStatements(current.parentScope);
+            const auto range = children.equal_range(part);
+            for (auto it = range.first; it != range.second; ++it) {
+                const PStatement &candidate = it.value();
                 if (candidate && candidate->kind == StatementKind::Namespace) {
                     statement = candidate;
                     break;

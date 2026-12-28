@@ -150,6 +150,7 @@ item 在两栈间原样往返（不经字段拷贝），`perLineLeftChars` 因�
    Move 的 seq 随行走、缓存自然有效。**Document 不再持有字体/字号/tabSize
    等任何度量状态**（构造函数不再接收 `QFont`），也不再提供像素 API。
 4. **文件 I/O 与编码**：`loadFromFile`/`saveToFile`、UTF-16/32 BOM 处理（`loadUTF16BOMFile` 等，`document.cpp`）、编码探测（`tryLoadFileByEncoding`）、换行风格（`NewlineType`/`lineBreak`）、`appendNewLineAtEOF`。
+   - **换行风格现状**：`mNewlineType` 构造默认 `Windows`（CRLF），`Document::setNewlineType`/`getNewlineType` 与视图侧 `QSynEdit::getNewlineType`/`setNewlineType` 只改该保存行尾类型（类型变化时 `QSynEdit` 发 `newlineTypeChanged` 信号，`Editor` 直接继承这两个接口），不改行内文本；`saveToFile` 每行统一拼 `lineBreak()` 写出。行尾格式为 `\r\n` / `\n` / `\r`（`Unix` / `Windows` / `MacOld`），检测规则取**首个换行序列**，文件中无换行符时保持原值不变。加载各路径覆盖：`ENCODING_AUTO_DETECT` 的 UTF-8/ASCII 分支直接检查首行原始字节；UTF-16/32 BOM（`loadUTF16BOMFile`/`loadUTF32BOMFile`）与非自动编码分支（解码后的完整 `QString`）经 `updateNewlineTypeFromText`（持 `mMutex` 锁内调用）在解码后统一检测；`tryLoadFileByEncoding` 回退路径首行剥行尾前按原始字节行尾判定。
 5. **线程同步**：`QRecursiveMutex mMutex` 横切保护上述全部职责。线程访问约定（多视图共享后同样成立）：
    - **文本内容/语法状态**：后台线程会读文档，现有两条路径：(a) CppParser 解析线程经 `EditorManager::getContentFromOpenedEditor`（`editormanager.cpp`，由 `CppFileParserThread` 触发）读全文；(b) 编译器线程构建命令行时取 `WORDXY` 宏（`compiler.cpp` → `macroVariables` → `wordAtCursor` → `tokenAt` → `getTokenAttr`，`qsynedit.cpp`），后者**克隆局部 syntaxer 扫描**、只经锁读 Document。因此文档读写都必须过 `mMutex`，且 syntaxer 指针本身的读取也要加锁（`setSyntaxer` 在 GUI 线程写）；
    - **UndoList/RedoList 自身无锁**：约定只在 GUI 线程访问（编辑、undo/redo 均由用户操作/快捷键触发，事件循环天然串行化）。多视图共享不产生竞争——两个视图不可能"同时"编辑，所有操作在 GUI 线程排队执行；后台线程不得触碰 undo/redo 栈；
@@ -555,6 +556,12 @@ insert-before"的早退（0 基迁移期的防御性绕过，80170a75），它�
 `shiftAnchorByChange` 误判为"锚点上方插入"而下推视口（ScrollPastEof 下可见症状：
 窗口首行后移一行）。已删除该早退，语法检查在全行范围生效。
 
+折叠查询顺序约定：`mCodeBlocks` 与各 `subBlocks` 均按 `fromLine` 非降序排列，但 `toLine`
+不保证单调。`foldStartAtLine` 按 `fromLine` 二分精确匹配；`checkFoldRange` 先用二分（按
+`acceptFromLine` 选 `upper_bound`/`lower_bound`）确定 `fromLine` 候选前缀终点，再按原条件
+在前缀内找首个匹配（`foldAroundLine`/`foldAroundLineEx`/`foldHidesLine` 均走此路径）；`foldEndAtLine`
+匹配 `toLine`，保留原有 `fromLine > line` 提前 break 的线性扫描。
+
 ### 5.3 foldStateDirty 与 reparseToLine：何时扫、扫到哪
 
 `contentChanged` 携带两个批次级元数据（随通知投递，非带外状态）：
@@ -595,6 +602,21 @@ insert-before"的早退（0 基迁移期的防御性绕过，80170a75），它�
 - **Scintilla 模型**：不维护块列表，折叠结构按 per-line level 序列按需推导；
   fold 结构上移到 Document（多视图共享结构、视图仅存 collapsed 集合）。
   性价比低，不主动做。
+
+### 5.5 纯空行缩进线（blankLineIndentGuideMode）
+
+`CodeFoldingOptions::blankLineIndentGuideMode`（`BlankLineIndentGuideMode`）控制纯空行（只含空格/Tab 的行，
+含完全空行 `""`）的缩进线绘制，默认 `LineStart`；非空行不受该选项影响：
+
+- `PreviousNonBlank`：纯空行沿用上方最近一个**可见且非空**行的缩进宽度（折叠隐藏行跳过，找不到则按 0 不画）。
+  `paintFoldAttributes` 在可见行循环前从起始文档行向上扫描一次求缓存初值，循环内遇到非空行更新缓存、
+  遇到纯空行直接使用缓存，不做逐空行回扫。
+- `LineStart`（默认）：纯空行只画第 0 列行首位置的一条缩进线（实现上将该行的有效缩进宽度设为 1，
+  使现有 `while (tabSteps < lineIndent)` 循环只执行 `tabSteps = 0` 一次）。
+- `OwnIndent`：按纯空行自身 `getLineIndent` 宽度画（`""` 宽度 0 不画）。
+- `Hide`：纯空行不画缩进线，也不做 `fillIndents` 填充。
+
+竖线与 `fillIndents` 仍由 `paintFoldAttributes` 中的同一个循环绘制，总开关仍是 `indentGuides`。
 
 ## 6. 信号机制
 

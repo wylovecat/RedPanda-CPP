@@ -110,7 +110,7 @@ QVector<CompletionToken> completionTokens(const QSynedit::QSynEdit *editor,
                     || cppSyntaxer->isRawStringNoEscape(state);
             characterRegion = cppSyntaxer->isCharNotFinished(state);
         }
-        result.append({text, syntaxer->getTokenType(), start, start + text.size(),
+        result.append({text, syntaxer->getTokenType(), start, start + (int)text.size(),
                        syntaxer->isCommentNotFinished(state), stringRegion, characterRegion});
         syntaxer->next();
     }
@@ -1147,18 +1147,28 @@ void Editor::prepareHighlightTokens(
         const std::shared_ptr<QHash<StatementKind, std::shared_ptr<ColorSchemeItem> > > &statementColors,
         bool includeTransientHighlights)
 {
+    HighlightLineContext lineContext;
+    if (mParser) {
+        lineContext.inActiveBranch = mParser->isLineInActiveBranch(mFilename, line);
+        lineContext.lineContent = lineText(line);
+        lineContext.isIncludeLine = mParser->isIncludeLine(lineContext.lineContent);
+        lineContext.cacheKeys.resize(tokens.size());
+        for (int i = 0; i < tokens.size(); ++i) {
+            if (tokens[i].tokenType == QSynedit::TokenType::Identifier)
+                lineContext.cacheKeys[i] = QString("%1 %2 %3").arg(lineSeq(line)).arg(tokens[i].ch).arg(tokens[i].text);
+        }
+    }
     QVector<PStatement> statements(tokens.size());
     bool useTrace = mParser && mParser->enabled() && !mParser->parsing()
             && highlightSyntaxer->language() == QSynedit::ProgrammingLanguage::CPP
-            && mParser->isLineInActiveBranch(mFilename, line)
-            && !mParser->isIncludeLine(lineText(line));
+            && lineContext.inActiveBranch && !lineContext.isIncludeLine;
     if (useTrace) {
         QVector<CppExpressionInputToken> input;
         input.reserve(tokens.size());
         for (const QSynedit::PaintHighlightToken &token : tokens)
             input.append({token.text, token.tokenType});
-        CppExpressionExtractor extractor(this, highlightSyntaxer);
-        QVector<CppExpressionUnit> units = extractor.extractLine(line, input);
+        QVector<CppExpressionUnit> units = CppExpressionExtractor::extractLine(
+                    this, highlightSyntaxer, line, input);
         PStatement scope = mParser->findScopeStatement(mFilename, line);
         for (CppExpressionUnit &unit : units) {
             bool needsEvaluation = false;
@@ -1168,9 +1178,7 @@ void Editor::prepareHighlightTokens(
                 int inputIndex = unit.inputTokenIndexes[i];
                 if (inputIndex < 0 || inputIndex >= tokens.size())
                     continue;
-                const QSynedit::PaintHighlightToken &token = tokens[inputIndex];
-                QString cacheKey = QString("%1 %2 %3").arg(lineSeq(line)).arg(token.ch).arg(token.text);
-                needsEvaluation = !mIdCache.contains(cacheKey);
+                needsEvaluation = !mIdCache.contains(lineContext.cacheKeys[inputIndex]);
             }
             if (!needsEvaluation)
                 continue;
@@ -1221,7 +1229,7 @@ void Editor::prepareHighlightTokens(
         prepareHighlightToken(line, tokens[i].ch, tokens[i],
                               useTrace ? &statements[i] : nullptr,
                               highlightSyntaxer, statementColors,
-                              includeTransientHighlights);
+                              includeTransientHighlights, &lineContext, i);
     }
 }
 
@@ -1230,7 +1238,9 @@ void Editor::prepareHighlightToken(
         const PStatement *resolvedStatement,
         const QSynedit::PConstSyntaxer &highlightSyntaxer,
         const std::shared_ptr<QHash<StatementKind, std::shared_ptr<ColorSchemeItem> > > &statementColors,
-        bool includeTransientHighlights)
+        bool includeTransientHighlights,
+        const HighlightLineContext *lineContext,
+        int tokenIndex)
 {
     const QString &token = paintToken.text;
     QSynedit::PTokenAttribute attr = paintToken.attr;
@@ -1243,14 +1253,18 @@ void Editor::prepareHighlightToken(
 
     if (mParser) {
         // ifdef lines
-        if (!mParser->isLineInActiveBranch(mFilename, line)) {
+        bool inActiveBranch = lineContext ? lineContext->inActiveBranch
+                                          : mParser->isLineInActiveBranch(mFilename, line);
+        if (!inActiveBranch) {
             background = highlightSyntaxer->commentAttribute()->background();
             if (tokenType != QSynedit::TokenType::Space)
                 foreground = highlightSyntaxer->commentAttribute()->foreground();
             return;
         }
-        QString lineContent = lineText(line);
-        if (mParser->isIncludeLine(lineContent) && tokenType != QSynedit::TokenType::Comment) {
+        QString localLineContent = lineContext ? QString() : lineText(line);
+        const QString &lineContent = lineContext ? lineContext->lineContent : localLineContent;
+        bool includeLine = lineContext ? lineContext->isIncludeLine : mParser->isIncludeLine(lineContent);
+        if (includeLine && tokenType != QSynedit::TokenType::Comment) {
             // #include header names (<>)
             int pos1=lineContent.indexOf("<");
             int pos2=lineContent.indexOf(">",pos1);
@@ -1265,7 +1279,11 @@ void Editor::prepareHighlightToken(
             CharPos p{ch,line};
 
             StatementKind kind;
-            QString cacheKey = QString("%1 %2 %3").arg(lineSeq(line)).arg(ch).arg(token);
+            QString localCacheKey;
+            if (!lineContext || tokenIndex < 0 || tokenIndex >= lineContext->cacheKeys.size())
+                localCacheKey = QString("%1 %2 %3").arg(lineSeq(line)).arg(ch).arg(token);
+            const QString &cacheKey = (lineContext && tokenIndex >= 0 && tokenIndex < lineContext->cacheKeys.size())
+                    ? lineContext->cacheKeys[tokenIndex] : localCacheKey;
             auto cached = mIdCache.constFind(cacheKey);
             if (cached != mIdCache.constEnd()) {
                 kind = cached.value();
@@ -5284,11 +5302,11 @@ QString Editor::getPreviousWordAtPositionForSuggestion(const CharPos &p, QSynedi
         QSynedit::PTokenAttribute attr = pSyntaxer->getTokenAttribute();
         QSynedit::TokenType tokenType = pSyntaxer->getTokenType();
         int start = pSyntaxer->getTokenPos();
-        int end = start + pSyntaxer->getToken().length();
-        QString token = pSyntaxer->getToken();
+        int end = start + pSyntaxer->getTokenLen();
         if (start>=ch ) {
             break;
         }
+        QString token = pSyntaxer->getToken();
         if (tokenType != QSynedit::TokenType::Comment
                 && tokenType != QSynedit::TokenType::Space) {
             tokenList.append(token);
@@ -5551,6 +5569,7 @@ void Editor::applySettings()
 
     codeFolding().indentGuides = mEditorSettings->showIndentLines();
     codeFolding().fillIndents = mEditorSettings->fillIndents();
+    codeFolding().blankLineIndentGuideMode = mEditorSettings->blankLineIndentGuideMode();
     codeFolding().rainbowIndentGuides = mEditorSettings->rainbowIndentGuides();
     codeFolding().rainbowIndents = mEditorSettings->rainbowIndents();
 

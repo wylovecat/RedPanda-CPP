@@ -432,8 +432,13 @@ void TestCppExpressionEvaluator::test_expression_evaluator_numeric_conversions()
 
     QCOMPARE(evaluate("shortValue + charValue").type.qualifiedName, "int");
     QCOMPARE(evaluate("flag ? shortValue : charValue").type.qualifiedName, "int");
-    QCOMPARE(evaluate("longValue + unsignedIntValue").type.qualifiedName, "unsigned long");
-    QCOMPARE(evaluate("longLongValue + unsignedLongValue").type.qualifiedName, "long long");
+    if (sizeof(long) == 4) {
+        QCOMPARE(evaluate("longValue + unsignedIntValue").type.qualifiedName, "unsigned long");
+        QCOMPARE(evaluate("longLongValue + unsignedLongValue").type.qualifiedName, "long long");
+    } else {
+        QCOMPARE(evaluate("longValue + unsignedIntValue").type.qualifiedName, "long");
+        QCOMPARE(evaluate("longLongValue + unsignedLongValue").type.qualifiedName, "unsigned long long");
+    }
 }
 
 void TestCppExpressionEvaluator::test_expression_evaluator_forbids_model_changes_outside_parse()
@@ -698,8 +703,16 @@ void TestCppExpressionEvaluator::test_evaluator_internal_token_parsing()
     emptyTemplate.tokenize({"<>"});
     index = 0;
     templateArguments.clear();
-    QVERIFY(!evaluator.readTemplateArguments(emptyTemplate.tokens(), index,
-                                             emptyTemplate.tokenCount(), templateArguments));
+    QVERIFY(evaluator.readTemplateArguments(emptyTemplate.tokens(), index,
+                                            emptyTemplate.tokenCount(), templateArguments));
+    QVERIFY(templateArguments.isEmpty());
+    QCOMPARE(index, emptyTemplate.tokenCount());
+    CppTokenizer malformedTemplate;
+    malformedTemplate.tokenize({"<,>"});
+    index = 0;
+    templateArguments.clear();
+    QVERIFY(!evaluator.readTemplateArguments(malformedTemplate.tokens(), index,
+                                             malformedTemplate.tokenCount(), templateArguments));
 
     CppTokenizer argumentTokens;
     argumentTokens.tokenize({"(1, 2.0, true)"});

@@ -1,3 +1,4 @@
+#include <optional>
 /*
  * Copyright (C) 2026 Roy Qu (royqh1979@gmail.com)
  *
@@ -23,10 +24,10 @@
 namespace {
 PStatement findInMap(const StatementMap &statements, const QString &name)
 {
-    const auto values = statements.values(name);
-    for (const PStatement &statement : values) {
-        if (statement)
-            return statement;
+    const auto range = statements.equal_range(name);
+    for (auto it = range.first; it != range.second; ++it) {
+        if (it.value())
+            return it.value();
     }
     return nullptr;
 }
@@ -47,8 +48,9 @@ bool isFunction(const PStatement &statement)
 
 PStatement findFunctionInMap(const StatementMap &statements, const QString &name)
 {
-    const auto values = statements.values(name);
-    for (const PStatement &statement : values) {
+    const auto range = statements.equal_range(name);
+    for (auto it = range.first; it != range.second; ++it) {
+        const PStatement &statement = it.value();
         PStatement target = statement;
         if (statement && statement->kind == StatementKind::InlineAlias)
             target = std::dynamic_pointer_cast<InlineAliasStatement>(statement)->target.lock();
@@ -166,9 +168,11 @@ EvalResult CppExpressionEvaluator::evaluate(
 {
     if (!range.isValid() || range.end > tokens.count())
         return {};
-    CppTypeResolver::EvaluationContext localEvaluation;
-    if (!evaluation)
-        evaluation = &localEvaluation;
+    std::optional<CppTypeResolver::EvaluationContext> localEvaluation;
+    if (!evaluation) {
+        localEvaluation.emplace();
+        evaluation = &*localEvaluation;
+    }
     evaluation->identifierTrace = trace;
     int index = range.start;
     int end = range.end;
@@ -531,9 +535,11 @@ EvalResult CppExpressionEvaluator::evaluatePostfixTail(
                 PStatement classStatement = result.type.declaration.lock();
                 PStatement constructor;
                 if (classStatement && classStatement->kind == StatementKind::Class) {
-                    for (const PStatement &candidate
-                         : std::dynamic_pointer_cast<Statement>(classStatement)->children.values(
-                             classStatement->command)) {
+                    const StatementMap &children =
+                            std::dynamic_pointer_cast<Statement>(classStatement)->children;
+                    const auto range = children.equal_range(classStatement->command);
+                    for (auto it = range.first; it != range.second; ++it) {
+                        const PStatement &candidate = it.value();
                         if (candidate && candidate->kind == StatementKind::Constructor) {
                             constructor = candidate;
                             break;
@@ -889,6 +895,10 @@ bool CppExpressionEvaluator::readTemplateArguments(
             while (closingCount-- > 0) {
                 --level;
                 if (level == 0) {
+                    if (arguments.isEmpty() && expression.trimmed().isEmpty()) {
+                        index = currentIndex;
+                        return true;
+                    }
                     if (!finishArgument())
                         return false;
                     index = currentIndex;
@@ -914,9 +924,11 @@ bool CppExpressionEvaluator::evaluateArgumentList(
         const CppTokenizer &tokenizer, const PStatement &context, QVector<TypeInfo> &arguments,
         CppTypeResolver::EvaluationContext *evaluationContext) const
 {
-    CppTypeResolver::EvaluationContext localEvaluation;
+    std::optional<CppTypeResolver::EvaluationContext> localEvaluation;
+    if (!evaluationContext)
+        localEvaluation.emplace();
     CppTypeResolver::EvaluationContext &evaluation = evaluationContext
-            ? *evaluationContext : localEvaluation;
+            ? *evaluationContext : *localEvaluation;
     arguments.clear();
     int index = 0;
     const bool result = evaluateArguments(tokenizer.tokens(), index, tokenizer.tokenCount(),

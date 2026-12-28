@@ -551,7 +551,7 @@ private:
     friend class TestEditorDisplay;
     friend class TestEditorSymbolCompletion;
     friend class TestEditorGeneral;
-    QMap<QString,StatementKind> mIdCache;
+    QHash<QString,StatementKind> mIdCache;
     qint64 mLastFocusOutTime;
 
     CodeSnippetsManager *mCodeSnippetsManager;
@@ -586,12 +586,20 @@ protected:
             const QSynedit::PConstSyntaxer &highlightSyntaxer,
             const std::shared_ptr<QHash<StatementKind, std::shared_ptr<ColorSchemeItem> > > &statementColors,
             bool includeTransientHighlights);
+    struct HighlightLineContext {
+        bool inActiveBranch = true;
+        bool isIncludeLine = false;
+        QString lineContent;
+        QVector<QString> cacheKeys;
+    };
     void prepareHighlightToken(
             int line, int ch, QSynedit::PaintHighlightToken &token,
             const PStatement *resolvedStatement,
             const QSynedit::PConstSyntaxer &highlightSyntaxer,
             const std::shared_ptr<QHash<StatementKind, std::shared_ptr<ColorSchemeItem> > > &statementColors,
-            bool includeTransientHighlights);
+            bool includeTransientHighlights,
+            const HighlightLineContext *lineContext = nullptr,
+            int tokenIndex = -1);
 
     // QObject interface
 public:

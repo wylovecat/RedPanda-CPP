@@ -1,5 +1,46 @@
 Red Panda C++ Version 4.0
 
+  - enhancement: Speed up CppSyntaxer identifier and keyword lexing by probing an open-addressing keyword hash table directly on string slices instead of allocating a QString per identifier, and track the previous else keyword with a flag.
+  - enhancement: Add Syntaxer::getTokenLen() and use it for callers that only need token length.
+
+  - enhancement: Reduce QSynEdit paint and folding lookup overhead with binary search in foldStartAtLine and fold candidate range boundaries in checkFoldRange, skipping layout hash lookups in non-wrapped line stepping, reusing one line-scan syntaxer per paint pass, and trimming redundant syntaxer state and glyph string work.
+  - enhancement: Speed up semantic highlight expression extraction by sharing one back-scan syntaxer and removing per-identifier token vector copies and redundant cache key formatting.
+  - enhancement: Add blank line indent guide option (follow previous non-blank line, line start only, own indent, or hide; defaults to line start only) in Editor General settings.
+  - fix: Run parseFileBlocking synchronously on the parser with priority over queued nonblocking requests.
+  - enhancement: Skip expression delimiters with stack-resident delimiter lists instead of per-token QSet and QString allocations.
+  - enhancement: Avoid redundant candidate list copies, parameter normalization scans and string allocations in declaration lookup and merge.
+  - enhancement: Skip unused bracket-span string building during type-name and template argument probing.
+  - enhancement: Avoid intermediate QList copies and per-segment duplicate allocations in qualified name splitting and statement map lookups.
+  - enhancement: Scan whitespace, identifier and directive-name spans in bulk and inline condition peekToken.
+  - enhancement: Compare token text via inline code-unit loops and bracket char switches instead of Qt compareStrings calls.
+  - enhancement: Parse plain qualified type names without re-tokenizing strings on cache misses.
+  - enhancement: Use struct cache keys for template binding frames and type recursion guards instead of concatenated address strings.
+  - enhancement: Render type and parameter text without intermediate QStringList and redundant trimmed copies.
+  - enhancement: Reuse declaration cast and avoid declarator prefix string temporaries in expression type rendering.
+  - enhancement: Construct fallback evaluation contexts lazily instead of building unused cache hash maps and env lists on every wrapper call.
+  - enhancement: Share base-class access modifier stripping without per-base temporary modifier strings.
+  - enhancement: Support GCC builtin type transforms (__add_*/__remove_*) and advertise them via __has_builtin.
+  - enhancement: Support GCC value type traits (__is_pointer, __is_reference, __is_const, __is_volatile, __is_function, __is_object, __is_convertible) and advertise them via __has_builtin.
+  - enhancement: Support GCC __decay and __array_rank builtins and advertise them via __has_builtin.
+  - enhancement: Support GCC __is_member_pointer, __is_member_object_pointer and __is_member_function_pointer traits.
+  - enhancement: Support GCC __type_pack_element angle-bracket type builtin and advertise it via __has_builtin.
+  - enhancement: Evaluate triviality builtins and std::is_trivially_* traits with dedicated type rules aligned with GCC instead of the generic string-based loop.
+  - enhancement: Support explicit template argument packs, empty template argument lists, and complex type pack expansions in template and decltype arguments, and parameter pack variable templates and bool(expr) constants in constant expressions.
+  - enhancement: Support __is_assignable and std::is_assignable, std::is_copy_assignable, std::is_move_assignable traits for GCC.
+  - enhancement: Evaluate GCC __has_trivial_destructor builtin in constant expressions.
+  - fix: Match trailing parameter pack patterns and unnamed template parameter positions in partial specializations, and substitute multi-segment type patterns per segment.
+  - fix: Evaluate implicit copy constructors in is_constructible when only other constructors are user-declared.
+  - fix: Align triviality results for std::optional and complex bases with GCC and return Unknown instead of unverified values when triviality evaluation is incomplete.
+  - fix: Add missing Qt includes and avoid volatile narrowing casts in tests so Qt6 Linux and Qt6 Clang builds compile cleanly.
+  - ci: Drop deprecated MSYS2 MINGW64 job and build Homebrew bottles through a local tap since Homebrew no longer loads local formula paths by name lookup.
+  - enhancement: Add a configurable default line ending for new files and show the current line ending in the status bar with a menu to change it.
+  - fix: Preserve original file line endings when opening with encoding auto-detection disabled, UTF-16/UTF-32 BOM files, or fallback encoding loads.
+  - fix: Backfill unnamed merged template parameter names from sibling declarations so commented-out forward parameter names do not collide under an empty key.
+  - fix: Record pure virtual specifiers and non-static member default initializers on Statements so abstract and default-constructor triviality checks are accurate.
+  - fix: Strip top-level cv (not pointee cv) in __remove_cv/__remove_cvref and restore cursor when speculative function-suffix parse in parseTypeText does not consume to end.
+  - enhancement: Classify keywords into a compact token field and dispatch declaration keywords by integer enum.
+  - enhancement: Bound control-header recovery skips to file and scope delimiters without building discarded strings.
+  - enhancement: Reuse session file line caches and load file lines without per-line character copies.
   - fix: Check system header include-directory membership with path separator boundaries.
   - fix: Normalize include directory paths when added so include_next and system header checks match them consistently.
   - fix: Collapse whitespace to a single space when stringizing macro arguments.
