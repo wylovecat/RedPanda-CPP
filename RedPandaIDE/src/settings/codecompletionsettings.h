@@ -88,8 +88,8 @@ public:
     bool mHideSymbolsStartsWithTwoUnderLine;
     bool mHideSymbolsStartsWithUnderLine;
      bool mShareParser;
-     bool mSkipSystemHeaderParsing;
-     int mMaxLinesToParse;
+     bool mSkipSystemHeaderParsing{false};
+     int mMaxLinesToParse{0};
      // _Base interface
 protected:
     void doSave() override;

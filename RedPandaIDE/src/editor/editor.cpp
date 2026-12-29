@@ -2873,6 +2873,7 @@ Editor::CompletionContext Editor::completionContextAt(const QSynedit::CharPos &p
             }
         }
         bool declarator = false;
+        bool parameterDeclarator = false;
         for (int start : starts) {
             QString statementText;
             int currentOffset = -1;
@@ -2898,18 +2899,24 @@ Editor::CompletionContext Editor::completionContextAt(const QSynedit::CharPos &p
             DeclarationInfo declaration;
             if (!parser.parseDeclaration(declaration))
                 continue;
+            bool matched = false;
             for (const DeclaratorInfo &candidate : declaration.declarators) {
                 if (candidate.name != tokens[current].text)
                     continue;
                 if ((candidate.namePosition.line == 0
                      && candidate.namePosition.column == currentOffset)
                         || !candidate.qualifier.isEmpty()) {
-                    declarator = true;
+                    matched = true;
                     break;
                 }
             }
-            if (declarator)
-                break;
+            if (!matched)
+                continue;
+            declarator = true;
+            // 参数列表（形如 `void f(Type v`）里的声明符不是函数定义名，
+            // 不应触发「未定义函数」补全；单独出现的函数名声明才是。
+            if (start > 0 && tokens[start - 1].text == "(")
+                parameterDeclarator = true;
         }
         if (declarator) {
             PStatement scope = mParser->findScopeStatement(mFilename, pos.line, pos.ch);
@@ -2917,6 +2924,8 @@ Editor::CompletionContext Editor::completionContextAt(const QSynedit::CharPos &p
                 scope = scope->parentScope.lock();
             if (!scope || scope->kind == StatementKind::Namespace
                     || scope->kind == StatementKind::Class) {
+                if (parameterDeclarator)
+                    return {CompletionContextKind::DeclaratorName, {}};
                 return {CompletionContextKind::FunctionDefinitionName, {}};
             }
             return {CompletionContextKind::DeclaratorName, {}};
