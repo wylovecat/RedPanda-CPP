@@ -199,7 +199,8 @@ private:
 
 private:
     CppSyntaxState mRange;
-    QString mLine;
+    QString mLineString;
+    const QChar *mLine = nullptr;
     int mLineSize;
     size_t mLineSeq;
 
@@ -224,8 +225,6 @@ private:
 
     QSet<QString> mCustomTypeKeywords;
     QStringViewHashMap<char> mCustomKeywordIndex;
-
-    void rebuildCustomKeywordIndex();
 
     PTokenAttribute mPreprocessorAttribute;
     PTokenAttribute mInvalidAttribute;

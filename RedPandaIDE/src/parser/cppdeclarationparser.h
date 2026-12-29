@@ -24,6 +24,7 @@
 #include "cpptypes.h"
 
 using SyntheticNameGenerator = std::function<QString()>;
+template <typename T> class QStringViewHashMap;
 
 struct LambdaInfo {
     QString command;
@@ -43,7 +44,8 @@ class CppDeclarationParser
 public:
     explicit CppDeclarationParser(TokenCursor &cursor,
                                   const CppParsingOptions &options = {},
-                                  SyntheticNameGenerator syntheticNameGenerator = {});
+                                  SyntheticNameGenerator syntheticNameGenerator = {},
+                                  QStringViewHashMap<QString> *stringPool = nullptr);
 
     bool parseDeclaration(DeclarationInfo &result);
     bool parseSimpleDeclaration(DeclarationInfo &result);
@@ -51,6 +53,8 @@ public:
     bool parseTemplatePrefix(DeclarationInfo &result);
     bool parseDeclSpecifierSeq(DeclSpecifierInfo &result, bool allowConstructor = false);
     bool parseDeclarator(DeclaratorInfo &result);
+    bool parseStructuredBinding(DeclarationInfo &result);
+    bool atStructuredBindingList() const;
     bool parseInitDeclaratorList(DeclarationInfo &result);
     bool parseFunctionSuffix(TypeDerivation &function);
     bool parseParameter(ParameterInfo &result);
@@ -68,7 +72,6 @@ private:
     bool parseTypeName(TypeInfo &result);
     bool skipTemplateArguments();
     bool isConstructorDeclaration();
-    bool parseStructuredBinding(DeclarationInfo &result);
     QString parseOperatorName();
     QString readBalancedToken(const char *opening, const char *closing, bool buildText = true);
     QString readConsumedText(const TokenCursor::Checkpoint &start);
@@ -95,12 +98,15 @@ private:
         QString encoded;
     };
 
+    QString internText(QStringView text) const;
+
     TokenCursor &mCursor;
     QString mClassName;
     QVector<TemplateParameterEntry> mTemplateParameters;
     SyntheticNameGenerator mSyntheticNameGenerator;
     int mSyntheticId = 0;
     CppParsingOptions mOptions;
+    QStringViewHashMap<QString> *mStringPool = nullptr;
 };
 
 #endif // CPPDECLARATIONPARSER_H

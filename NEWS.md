@@ -1,5 +1,25 @@
 Red Panda C++ Version 4.0
 
+  - fix: Rename parameters reliably from either the parameter declaration or body usages without touching same-named variables in sibling functions, and keep `if` init variables visible in `else` blocks.
+  - fix: Rename a class or constructor together with its destructors, and explicitly reject renaming destructors, operator symbols, keywords, or literals without modifying files.
+  - fix: Resolve `this->member` and unqualified inherited member names inside class member functions for navigation, highlight and rename, and look up scopes by line and column instead of line-only matching.
+  - fix: Check keywords against the self-contained parser keyword table instead of an uninitialized legacy map, and exclude compiler-internal extension names from C++ keyword completion.
+  - enhancement: Avoid redundant QString handle copies and allocations in basic text search pattern lookup and refactor command matching.
+  - fix: Record file encoding and newline type during Find in Files and Refactor scanning, and load and save unopened files with the recorded values so BOM, project encodings such as GBK, and CRLF/LF are preserved regardless of system locale; skip files with undetermined encoding in Find in Files and fail Refactor instead of writing mojibake.
+  - enhancement: Speed up project-wide Find References and Rename by scanning each file lexically once per search without creating temporary Editor widgets, then resolving candidates per translation unit and deduplicating with hash indexes.
+  - enhancement: Speed up Find in Files searches by throttling progress dialog updates to 60ms intervals and removing duplicate processEvents calls after modal setValue (which already pumps events).
+  - fix: Parse if constexpr conditions and create init-statement variables scoped to the if body.
+  - enhancement: Support basic C++17 CTAD for class templates using implicit constructor guides and explicit deduction guides (without creating guide statements), storing explicit guides on ClassStatement and falling back to the bare class name when deduction is not fully concrete.
+  - enhancement: Support C++17 structured bindings with auto&, const auto&, auto&& and range-for declarations, create binding variables in their enclosing scopes (including switch init-statements), and deduce binding types for arrays, aggregate members and std::tuple/std::pair/std::array.
+  - enhancement: Speed up code completion filtering and sorting (~69% faster in microbenchmarks) by storing match ranges and scores in popup-local value buffers instead of allocating per-match objects on shared AST statements.
+  - fix: Use persistent symbol usage statistics for completion usage sorting and increment them on selection without overwriting stored counts after reparse or restart.
+
+  - fix: Keep Function derivations in function type typedefs instead of stripping them from typeInfo so function typedef pointers resolve to the correct function type.
+  - fix: Support calling function pointer variables (including typedef pointers, member function pointer fields and function-type-typedef pointers) in expression evaluation, and decay bare function names to function pointers in call arguments instead of matching int parameters.
+  - enhancement: Show parameter hints in function tips for function pointer variables (raw pointers, typedef-named pointers and function-type-typedef pointers).
+
+  - enhancement: Cut AST statement memory footprint by sinking fields into single-inheritance leaf classes tracked by familyMask, storing templatePattern as a nullable shared_ptr and removing dead fields and downcast helper wrappers.
+
   - enhancement: Speed up CppSyntaxer identifier and keyword lexing by probing an open-addressing keyword hash table directly on string slices instead of allocating a QString per identifier, and track the previous else keyword with a flag.
   - enhancement: Add Syntaxer::getTokenLen() and use it for callers that only need token length.
 

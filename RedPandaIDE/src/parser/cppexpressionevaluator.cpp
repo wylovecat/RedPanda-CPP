@@ -53,7 +53,7 @@ PStatement findFunctionInMap(const StatementMap &statements, const QString &name
         const PStatement &statement = it.value();
         PStatement target = statement;
         if (statement && statement->kind == StatementKind::InlineAlias)
-            target = std::dynamic_pointer_cast<InlineAliasStatement>(statement)->target.lock();
+            target = static_cast<InlineAliasStatement *>(statement.get())->target.lock();
         if (isFunction(target))
             return statement;
     }
@@ -488,6 +488,20 @@ EvalResult CppExpressionEvaluator::evaluatePostfixTail(
             } else if (call) {
                 member = mResolver.invokeMember(receiver, memberName, arguments, explicitArguments,
                                                 evaluation);
+                if (explicitArguments.isEmpty() && member.type.qualifiedName.isEmpty()) {
+                    MemberEvalResult field = mResolver.memberAccess(receiver, memberName, evaluation);
+                    if (functionCallDerivationIndex(field.type) >= 0) {
+                        TypeInfo calledType = mOperations.invokeResult(
+                                    field.type, arguments, evaluation, &member.invocation);
+                        if (!calledType.qualifiedName.isEmpty()) {
+                            member.statement = field.statement;
+                            member.type = calledType;
+                            member.invocation.statement = field.statement;
+                            member.instance = mResolver.resolveInstance(
+                                        calledType, {}, {}, evaluation);
+                        }
+                    }
+                }
             } else {
                 member = mResolver.memberAccess(receiver, memberName, evaluation);
             }
@@ -536,7 +550,7 @@ EvalResult CppExpressionEvaluator::evaluatePostfixTail(
                 PStatement constructor;
                 if (classStatement && classStatement->kind == StatementKind::Class) {
                     const StatementMap &children =
-                            std::dynamic_pointer_cast<Statement>(classStatement)->children;
+                            static_cast<ScopeStatement *>(classStatement.get())->children;
                     const auto range = children.equal_range(classStatement->command);
                     for (auto it = range.first; it != range.second; ++it) {
                         const PStatement &candidate = it.value();
@@ -570,11 +584,18 @@ EvalResult CppExpressionEvaluator::evaluatePostfixTail(
                 result.instance = called;
                 updateInvocationTrace(evaluation, result);
             } else {
+                const PStatement calleeStatement = result.statement
+                        ? result.statement : result.baseStatement;
+                const bool functionPointerCall = functionCallDerivationIndex(result.type) >= 0;
                 QVector<TypeInfo> arguments;
                 if (!evaluateArguments(tokens, index, end, context, arguments, evaluation))
                     return {};
                 result.type = mOperations.invokeResult(result.type, arguments, evaluation,
                                                        &result.invocation);
+                if (functionPointerCall && !result.invocation.statement
+                        && !result.type.qualifiedName.isEmpty()) {
+                    result.invocation.statement = calleeStatement;
+                }
                 result.instance = mResolver.resolveInstance(result.type, {}, {}, evaluation);
             }
             result.kind = EvalStatementKind::Variable;
@@ -627,9 +648,12 @@ EvalResult CppExpressionEvaluator::evaluatePrimary(
         return result;
     }
     if (initial.text == "this") {
-        if (!context)
+        PStatement enclosingClass = context;
+        while (enclosingClass && enclosingClass->kind != StatementKind::Class)
+            enclosingClass = enclosingClass->parentScope.lock();
+        if (!enclosingClass)
             return {};
-        EvalResult result = createResult(context, evaluation);
+        EvalResult result = createResult(enclosingClass, evaluation);
         result.type.derivations.prepend(TypeDerivation::pointer());
         result.instance.type = result.type;
         result.kind = EvalStatementKind::Variable;
@@ -774,12 +798,12 @@ EvalResult CppExpressionEvaluator::createResult(
         result.kind = EvalStatementKind::Namespace;
         break;
     case StatementKind::NamespaceAlias:
-        result.type = std::dynamic_pointer_cast<Statement>(statement)->typeInfo;
+        result.type = static_cast<const Statement *>(statement.get())->typeInfo;
         result.type.declaration = mResolver.findStatement(result.type.qualifiedName);
         result.kind = EvalStatementKind::Namespace;
         break;
     case StatementKind::InlineAlias:
-        return createResult(std::dynamic_pointer_cast<InlineAliasStatement>(statement)->target.lock(),
+        return createResult(static_cast<InlineAliasStatement *>(statement.get())->target.lock(),
                             evaluation);
     case StatementKind::Class:
     case StatementKind::EnumType:
@@ -791,7 +815,7 @@ EvalResult CppExpressionEvaluator::createResult(
     case StatementKind::Typedef:
     case StatementKind::Alias:
         if (statement->kind == StatementKind::Alias) {
-            const Statement &alias = *std::dynamic_pointer_cast<Statement>(statement);
+            const Statement &alias = *static_cast<const Statement *>(statement.get());
             if (!alias.value.isEmpty()) {
                 PStatement target = mResolver.findStatement(alias.value, statement->parentScope.lock());
                 if (target && isFunction(target)) {
@@ -820,7 +844,7 @@ EvalResult CppExpressionEvaluator::createResult(
     case StatementKind::Function:
     case StatementKind::OverloadedOperator:
     case StatementKind::LiteralOperator:
-        result.type = std::dynamic_pointer_cast<Statement>(statement)->typeInfo;
+        result.type = static_cast<const Statement *>(statement.get())->typeInfo;
         result.kind = EvalStatementKind::Function;
         break;
     case StatementKind::Lambda:
@@ -833,7 +857,7 @@ EvalResult CppExpressionEvaluator::createResult(
     case StatementKind::LocalVariable:
     case StatementKind::Parameter:
     case StatementKind::Enum:
-        result.instance = mResolver.resolveInstance(std::dynamic_pointer_cast<Statement>(statement)->typeInfo, {},
+        result.instance = mResolver.resolveInstance(static_cast<const Statement *>(statement.get())->typeInfo, {},
                                                     statement->parentScope.lock(), evaluation);
         result.type = result.instance.type;
         result.kind = EvalStatementKind::Variable;
@@ -958,6 +982,17 @@ bool CppExpressionEvaluator::evaluateArguments(
             EvalResult argument = evaluateBinary(tokens, index, end, context, 2, evaluation);
             if (!argument.isValid())
                 return false;
+            if (argument.kind == EvalStatementKind::Function) {
+                PStatement fnStmt = argument.statement ? argument.statement : argument.baseStatement;
+                if (isFunctionStatement(fnStmt)) {
+                    const auto *fn = static_cast<const FunctionStatement *>(fnStmt.get());
+                    QVector<TypeDerivation> derivations;
+                    derivations.append(TypeDerivation::pointer());
+                    derivations.append(TypeDerivation::function(fn->parameters));
+                    derivations += argument.type.derivations;
+                    argument.type.derivations = derivations;
+                }
+            }
             arguments.append(argument.type);
         }
         if (index < end && tokens[index].text == ",") {
@@ -1061,14 +1096,14 @@ PStatement CppExpressionEvaluator::findVisibleStatement(const QString &name,
     while (scope) {
         if (PStatement result = findDirectStatement(scope, name))
             return result;
-        const QSet<QString> *usingList = scope->kind == StatementKind::Namespace
-                ? &std::dynamic_pointer_cast<NamespaceStatement>(scope)->usingList
-                : &std::dynamic_pointer_cast<Statement>(scope)->usingList;
+        static const QSet<QString> emptyUsingList;
+        const QSet<QString> *usingList = isScopeStatement(scope)
+                ? &static_cast<const ScopeStatement *>(scope.get())->usingList
+                : &emptyUsingList;
         for (const QString &usingName : *usingList) {
             PStatement target = mResolver.findStatement(usingName, scope);
             if (target && (target->kind == StatementKind::Namespace
-                           || target->kind == StatementKind::EnumType
-                           || target->kind == StatementKind::EnumClassType)) {
+                           || isEnumDeclarationKind(target->kind))) {
                 if (PStatement result = findDirectStatement(target, name))
                     return result;
             }
@@ -1087,14 +1122,14 @@ PStatement CppExpressionEvaluator::findVisibleFunction(const QString &name,
     while (scope) {
         if (PStatement result = findDirectFunction(scope, name))
             return result;
-        const QSet<QString> *usingList = scope->kind == StatementKind::Namespace
-                ? &std::dynamic_pointer_cast<NamespaceStatement>(scope)->usingList
-                : &std::dynamic_pointer_cast<Statement>(scope)->usingList;
+        static const QSet<QString> emptyUsingList;
+        const QSet<QString> *usingList = isScopeStatement(scope)
+                ? &static_cast<const ScopeStatement *>(scope.get())->usingList
+                : &emptyUsingList;
         for (const QString &usingName : *usingList) {
             PStatement target = mResolver.findStatement(usingName, scope);
             if (target && (target->kind == StatementKind::Namespace
-                           || target->kind == StatementKind::EnumType
-                           || target->kind == StatementKind::EnumClassType)) {
+                           || isEnumDeclarationKind(target->kind))) {
                 if (PStatement result = findDirectFunction(target, name))
                     return result;
             }
@@ -1110,13 +1145,29 @@ PStatement CppExpressionEvaluator::findVisibleFunction(const QString &name,
 PStatement CppExpressionEvaluator::findDirectStatement(const PStatement &scope,
                                                        const QString &name) const
 {
-    return findInMap(mModel.childrenStatements(scope), name);
+    if (PStatement direct = findInMap(mModel.childrenStatements(scope), name))
+        return direct;
+    if (scope && scope->kind == StatementKind::Class) {
+        for (const PStatement &member : mResolver.resolveMembersOfClass(scope, scope)) {
+            if (member && member->command == name)
+                return member;
+        }
+    }
+    return nullptr;
 }
 
 PStatement CppExpressionEvaluator::findDirectFunction(const PStatement &scope,
                                                       const QString &name) const
 {
-    return findFunctionInMap(mModel.childrenStatements(scope), name);
+    if (PStatement direct = findFunctionInMap(mModel.childrenStatements(scope), name))
+        return direct;
+    if (scope && scope->kind == StatementKind::Class) {
+        for (const PStatement &member : mResolver.resolveMembersOfClass(scope, scope)) {
+            if (member && member->command == name && isFunction(member))
+                return member;
+        }
+    }
+    return {};
 }
 
 ClassInstance CppExpressionEvaluator::memberReceiver(

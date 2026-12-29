@@ -11,6 +11,8 @@
 #include "src/parser/cppparser.h"
 #include "src/parser/parserutils.h"
 #include "src/settings/codecompletionsettings.h"
+#include "src/symbolusagemanager.h"
+#include "src/settings/dirsettings.h"
 #include "src/settings/editorsettings.h"
 #include "test_editor_general.h"
 #ifdef REDPANDA_PARSER_STDLIB_TEST
@@ -102,7 +104,7 @@ void TestEditorGeneral::test_hard_define_statement_visibility_and_hint()
         return true;
     }, [](const QString &) { return 1; });
     CppParser::parseFileBlocking(parser, "main.cpp", "");
-    PStatement statement = parser->findStatementOf("main.cpp", QStringList{"__cplusplus"}, 0);
+    PStatement statement = parser->findStatementOf("main.cpp", QStringList{"__cplusplus"}, 0, 0);
     QVERIFY(statement);
     QCOMPARE(statement->kind, StatementKind::Preprocessor);
 
@@ -785,6 +787,7 @@ void TestEditorGeneral::test_completion_after_type_is_suppressed()
             popup.setShowEditorCaretFunc([] {});
             mEditor->setCompletionPopup(&popup);
 
+            QVERIFY(parser->freeze());
             if (useIme) {
                 QInputMethodEvent event;
                 event.setCommitString("v");
@@ -793,6 +796,7 @@ void TestEditorGeneral::test_completion_after_type_is_suppressed()
                 QKeyEvent event(QEvent::KeyPress, Qt::Key_V, Qt::NoModifier, "v");
                 mEditor->keyPressEvent(&event);
             }
+            parser->unFreeze();
 
             QCOMPARE(mEditor->lineText(test.line), editorLines[test.line] + "v");
             QVERIFY2(!popup.isVisible(), qPrintable(test.parsedLines[test.line]));
@@ -981,7 +985,7 @@ void TestEditorGeneral::test_parser_hint_standard_library_nested_return_type()
     QVERIFY2(hint.contains("__remove_return_type"), qPrintable(hint));
     QVERIFY2(hint.contains("stl_list.h("), qPrintable(hint));
 
-    PStatement statement = parser->findStatementOf(listTcc, expression, line);
+    PStatement statement = parser->findStatementOf(listTcc, expression, line, 0);
     QVERIFY(statement);
     StatementOccurrence declaration = statementDeclarationForNavigation(statement, listTcc);
     QVERIFY(declaration.range.start.isValid());
@@ -1031,7 +1035,7 @@ void TestEditorGeneral::test_completion_confirm_abort_from_standard_library()
         return mEditor->onCompletionKeyPressed(event);
     });
     popup.setParser(parser);
-    popup.setCurrentScope(parser->findScopeStatement(filename, 3));
+    popup.setCurrentScope(parser->findScopeStatement(filename, 3, 0));
     popup.prepareSearch("", {"std"}, "::", {}, filename, 3,
                         CodeCompletionType::Normal, {});
     popup.search("", false, mEditorSettings->colorScheme());
@@ -1122,7 +1126,7 @@ void TestEditorGeneral::test_completion_using_string_member()
     QString bitsStdcpp;
     QVERIFY(configureStandardLibraryParser(parser, bitsStdcpp));
     CppParser::parseFileBlocking(parser, filename, "");
-    PStatement variable = parser->findStatementOf(filename, "sss", 6);
+    PStatement variable = parser->findStatementOf(filename, "sss", 6, 0);
     PStatement imported = parser->findStatement("string");
     PStatement stringAlias = parser->findStatement("std::string");
     QVERIFY(variable && imported && stringAlias);
@@ -1131,7 +1135,7 @@ void TestEditorGeneral::test_completion_using_string_member()
              stringAlias);
     QStringList ownerExpression{"sss", "."};
     EvalResult owner = parser->evalExpression(
-                filename, ownerExpression, parser->findScopeStatement(filename, 6));
+                filename, ownerExpression, parser->findScopeStatement(filename, 6, 0));
     QVERIFY(owner.isValid());
     QCOMPARE(owner.type.declaration.lock(), parser->findStatement("std::basic_string"));
     mEditor->setFilename(filename);
@@ -1143,7 +1147,7 @@ void TestEditorGeneral::test_completion_using_string_member()
     CodeCompletionPopup popup(mColorManager.get(), nullptr);
     popup.setShowEditorCaretFunc([] {});
     popup.setParser(parser);
-    popup.setCurrentScope(parser->findScopeStatement(filename, 6));
+    popup.setCurrentScope(parser->findScopeStatement(filename, 6, 0));
     popup.prepareSearch("", {"sss"}, ".", {}, filename, 6,
                         CodeCompletionType::Normal, {});
     popup.search("", false, mEditorSettings->colorScheme());
@@ -1205,7 +1209,7 @@ void TestEditorGeneral::test_completion_confirm_const_noarg_function()
         return mEditor->onCompletionKeyPressed(event);
     });
     popup.setParser(parser);
-    popup.setCurrentScope(parser->findScopeStatement(filename, 5));
+    popup.setCurrentScope(parser->findScopeStatement(filename, 5, 0));
     popup.prepareSearch("", {"que"}, ".", {}, filename, 5,
                         CodeCompletionType::Normal, {});
     popup.search("ba", false, mEditorSettings->colorScheme());
@@ -1225,6 +1229,91 @@ void TestEditorGeneral::test_completion_confirm_const_noarg_function()
     mEditor->setCodeCompletionSettings(nullptr);
 }
 #endif
+
+
+void TestEditorGeneral::test_completion_usage_count_increments_persistent_value()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString filename = tmp.filePath(QStringLiteral("usage_count_reparse.cpp"));
+    const QStringList lines{
+        "void targetSymbol(int v);",
+        "void testFunc() { targetSymbol(1); }"
+    };
+    PCppParser parser = std::make_shared<CppParser>();
+    parser->setOnGetFileStream([&lines](const QString &, QStringList &buffer, int &) {
+        buffer = lines;
+        return true;
+    }, [](const QString &) { return 1; });
+    parser->addProjectFile(filename);
+    CppParser::parseFileBlocking(parser, filename, "");
+
+    mEditor->setFilename(filename);
+    mEditor->setFileType(FileType::CppSource, false);
+    mEditor->loadContent(lines);
+    mEditor->setCaretPos({10, 1});
+    mEditor->setCppParser(parser);
+
+    CodeCompletionSettings completionSettings(mSettingsPersistor.get());
+    completionSettings.load();
+    completionSettings.setEnabled(true);
+    completionSettings.setRecordUsage(true);
+    mEditor->setCodeCompletionSettings(&completionSettings);
+    mEditor->mCodeCompletionEnabled = true;
+    CodeCompletionPopup popup(mColorManager.get(), nullptr);
+    popup.setShowEditorCaretFunc([] {});
+    popup.setParser(parser);
+    mEditor->setCompletionPopup(&popup);
+
+    const QString fullName = QStringLiteral("targetSymbol");
+    SettingsPersistor persistor(tmp.filePath(QStringLiteral("cfg.ini")));
+    DirSettings dirSettings(&persistor);
+    SymbolUsageManager usageManager(&dirSettings);
+    usageManager.updateUsage(fullName, 10);
+
+    mEditor->setSymbolUsageManager(&usageManager);
+    connect(mEditor.get(), &Editor::symbolChoosed, &usageManager, &SymbolUsageManager::updateUsage);
+
+    // Custom keywords are added as Keyword statements with fullName == command == keyword
+    QSet<QString> customKeywords{fullName};
+    popup.prepareSearch(fullName, {}, QString(), {}, filename, 0,
+                        CodeCompletionType::KeywordsOnly, customKeywords);
+    popup.search(fullName, false, mEditorSettings->colorScheme());
+    QVERIFY(popup.selectedStatement());
+    QCOMPARE(popup.selectedStatement()->fullName, fullName);
+
+    // First selection must read persistent count 10 and emit 11 (old code emitted 1 from AST usageCount=0)
+    mEditor->completionInsert(false);
+    QCOMPARE(usageManager.usageCount(fullName), 11);
+
+    // Simulate new AST state from reparse: fresh parser and fresh popup candidates with same fullName
+    PCppParser parser2 = std::make_shared<CppParser>();
+    parser2->setOnGetFileStream([&lines](const QString &, QStringList &buffer, int &) {
+        buffer = lines;
+        return true;
+    }, [](const QString &) { return 1; });
+    parser2->addProjectFile(filename);
+    CppParser::parseFileBlocking(parser2, filename, "");
+    mEditor->setCppParser(parser2);
+    popup.setParser(parser2);
+    popup.prepareSearch(fullName, {}, QString(), {}, filename, 0,
+                        CodeCompletionType::KeywordsOnly, customKeywords);
+    popup.search(fullName, false, mEditorSettings->colorScheme());
+    QVERIFY(popup.selectedStatement());
+
+    mEditor->completionInsert(false);
+    QCOMPARE(usageManager.usageCount(fullName), 12);
+
+    // Persist to JSON in QTemporaryDir and reload from a fresh manager
+    usageManager.save();
+    SymbolUsageManager reloaded(&dirSettings);
+    reloaded.load();
+    QCOMPARE(reloaded.usageCount(fullName), 12);
+
+    mEditor->setCompletionPopup(nullptr);
+    mEditor->setCodeCompletionSettings(nullptr);
+}
+
 
 void TestEditorGeneral::test_semantic_export_profile()
 {

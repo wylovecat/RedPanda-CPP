@@ -151,7 +151,7 @@ static QModelIndex classBrowserIndexForCurrentSymbol(
     PStatement statement = editor->parser()->findStatementOf(
                 editor->filename(),
                 CppExpressionExtractor::extract(editor, editor->syntaxer(), pos),
-                pos.line);
+                pos.line, pos.ch);
     if (!statement)
         return QModelIndex();
     StatementOccurrence declaration = statementDeclarationForNavigation(
@@ -3091,6 +3091,12 @@ void MainWindow::showRenameError(RenameResult result)
         break;
     case RenameResult::FileAccess:
         message = tr("Can't open or save a file for rename.");
+        break;
+    case RenameResult::EncodingError:
+        message = tr("Can't determine encoding of a file for rename.");
+        break;
+    case RenameResult::NotRenameable:
+        message = tr("This symbol cannot be renamed.");
         break;
     case RenameResult::Success:
     case RenameResult::NoSelection:
@@ -8705,7 +8711,13 @@ void MainWindow::on_actionRename_Symbol_triggered()
                                       false);
     }
     PStatement oldStatement = editor->parser()->findStatementOf(
-                editor->filename(), expression, oldCaret.line);
+                editor->filename(), expression, oldCaret.line, oldCaret.ch);
+    if (!oldStatement) {
+        if (PStatement functionScope = editor->parser()->findFunctionAt(
+                    editor->filename(), oldCaret.line))
+            oldStatement = editor->parser()->findStatementOf(
+                        editor->filename(), expression, functionScope);
+    }
     bool isUndefinedLocalVar = !oldStatement;
     if (isUndefinedLocalVar && expression.size() != 1)
         return;
@@ -8985,25 +8997,25 @@ void MainWindow::on_btnReplace_clicked()
         } else {
             editor = mEditorManager->getOpenedEditor(file->filename);
         }
-        bool needSave=false;
-        std::shared_ptr<Editor> pEditor;
-        if (editor) {
-            editor->clearSelection();
-        } else {
-            needSave=true;
-            pEditor = std::make_shared<Editor>(nullptr);
-            editor = pEditor.get();
-            QByteArray encoding;
-            editor->setSyntaxer(SyntaxerManager::getSyntaxer(QSynedit::ProgrammingLanguage::CPP));
+        if (!editor) {
             try {
-                editor->loadFromFile(file->filename,ENCODING_AUTO_DETECT,encoding);
+                if (SearchResultReplacer::replaceInUnopenedFile(
+                            file->filename, *results, *file, newWord)
+                        != SearchResultReplaceError::None) {
+                    QMessageBox::critical(this,
+                                          tr("Replace Error"),
+                                          tr("Contents has changed since last search!"));
+                    return;
+                }
             } catch(FileError e) {
                 QMessageBox::critical(this,
                                       tr("Replace Error"),
                                       e.reason());
                 return;
             }
+            continue;
         }
+        editor->clearSelection();
         if (SearchResultReplacer::replaceSelected(
                     *editor, *results, *file, newWord)
                 != SearchResultReplaceError::None) {
@@ -9011,18 +9023,6 @@ void MainWindow::on_btnReplace_clicked()
                                   tr("Replace Error"),
                                   tr("Contents has changed since last search!"));
             return;
-        }
-        if (needSave) {
-            QByteArray realEncoding;
-            QFile toFile(file->filename);
-            try {
-                editor->saveToFile(toFile,editor->editorEncoding(), realEncoding);
-            } catch(FileError e) {
-                QMessageBox::critical(this,
-                                      tr("Replace Error"),
-                                      e.reason());
-                return;
-            }
         }
     }
     showSearchReplacePanel(false);
