@@ -3292,24 +3292,29 @@ This writes to the teaching site and the teacher will see it.</source>
         <translation>方块</translation>
     </message>
     <message>
-        <location filename="../src/settingsdialog/editorgeneralwidget.cpp"/>
+        <location/>
         <source>Follow Previous Non-blank Line</source>
         <translation>沿用上一个非空行</translation>
     </message>
     <message>
-        <location filename="../src/settingsdialog/editorgeneralwidget.cpp"/>
+        <location/>
         <source>Line Start Only</source>
         <translation>仅行首</translation>
     </message>
     <message>
-        <location filename="../src/settingsdialog/editorgeneralwidget.cpp"/>
+        <location/>
         <source>Own Indent</source>
         <translation>自身</translation>
     </message>
     <message>
-        <location filename="../src/settingsdialog/editorgeneralwidget.cpp"/>
+        <location/>
         <source>Hide</source>
         <translation>不显示</translation>
+    </message>
+    <message>
+        <location/>
+        <source>Follow Previous Non-blank Line Start</source>
+        <translation>沿用上一个非空行行首</translation>
     </message>
 </context>
 <context>
@@ -3450,6 +3455,18 @@ This writes to the teaching site and the teacher will see it.</source>
         <location line="+1"/>
         <source>UTF-8 BOM</source>
         <translation>UTF-8 BOM</translation>
+    </message>
+    <message>
+        <source>Default indentation for new files</source>
+        <translation>新建文件的默认缩进方式</translation>
+    </message>
+    <message>
+        <source>Spaces</source>
+        <translation>空格</translation>
+    </message>
+    <message>
+        <source>Width:</source>
+        <translation>宽度:</translation>
     </message>
 </context>
 <context>
@@ -8949,6 +8966,40 @@ This writes to the teaching site and the teacher will see it.</source>
         <source>Locate in Class Browser</source>
         <translation>在结构浏览器中定位符号</translation>
     </message>
+    <message>
+        <source>Indentation</source>
+        <translation>缩进方式</translation>
+    </message>
+    <message>
+        <source>Spaces: %1</source>
+        <translation>空格: %1</translation>
+    </message>
+    <message>
+        <source>Custom Spaces...</source>
+        <translation>自定义空格...</translation>
+    </message>
+    <message>
+        <source>Indent Width</source>
+        <translation>缩进宽度</translation>
+    </message>
+    <message>
+        <source>Spaces per indent level:</source>
+        <translation>每级缩进的空格数:</translation>
+    </message>
+    <message>
+        <source>Indentation Style</source>
+        <translation>缩进方式</translation>
+    </message>
+    <message>
+        <source>Convert existing indentation to the new indent style?</source>
+        <translation>是否将文档中已有的行首缩进替换为新的缩进方式？</translation>
+    </message>
+    <message>
+        <source>Yes: replace leading indentation in all lines and switch to the new style.
+No: switch the style only for future edits.</source>
+        <translation>是：替换所有行的行首缩进并切换到新方式。
+否：仅切换缩进方式，之后的新增编辑按新方式处理。</translation>
+    </message>
 </context>
 <context>
     <name>MemoryModel</name>
@@ -13454,7 +13505,7 @@ This writes to the teaching site and the teacher will see it.</source>
         <translation>自动使用空格代替制表符(Tab)</translation>
     </message>
     <message>
-        <location line="+25"/>
+        <location line="+18"/>
         <source>Tab Width</source>
         <translation>制表符(Tab)宽度</translation>
     </message>
@@ -13600,7 +13651,7 @@ This writes to the teaching site and the teacher will see it.</source>
         <translation>光标颜色</translation>
     </message>
     <message>
-        <location filename="../src/settingsdialog/editorgeneralwidget.ui"/>
+        <location/>
         <source>Blank Line Indent Lines</source>
         <translation>纯空行缩进线</translation>
     </message>

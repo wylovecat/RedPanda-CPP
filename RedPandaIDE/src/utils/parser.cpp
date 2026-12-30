@@ -28,7 +28,6 @@ void reconfigureCppParser(std::shared_ptr<CppParser> parser,
         return;
     // Configure parser
     parser->resetForReuse();
-    parser->setEnabled(true);
     parser->setSkipSystemHeaderParsing(pSettings->codeCompletion().skipSystemHeaderParsing());
 
     // Set options depending on the current compiler set

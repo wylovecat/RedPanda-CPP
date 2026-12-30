@@ -239,7 +239,6 @@ Editor::Editor(QWidget *parent):
     mEvalTipReadyCallback = nullptr;
     mGetReformatterFunc = nullptr;
     mGetMacroVarsFunc = nullptr;
-    mGetCppParserFunc = nullptr;
 #ifdef ENABLE_SDCC
     mGetCompilerTypeForEditorFunc = nullptr;
 #endif
@@ -257,7 +256,7 @@ Editor::Editor(QWidget *parent):
     mBackupFile=nullptr;
     mHighlightCharPos1 = CharPos{-1,-1};
     mHighlightCharPos2 = CharPos{-1,-1};
-    mCurrentLineModified = false;
+    mModifiedYetNotReparse = false;
 
     mFunctionTooltip = nullptr;
     mCompletionPopup = nullptr;
@@ -351,7 +350,6 @@ void Editor::loadFile(QString filename, bool parse) {
     setStatusChanged(QSynedit::StatusChange::Custom0);
 
     if (parse) {
-        setCppParser();
         reparse();
         reparseTodo();
         checkSyntaxInBack();
@@ -385,6 +383,7 @@ bool Editor::save(bool force, bool doReparse) {
     if (this->mIsNew && !force) {
         return saveAs("", doReparse);
     }    
+    const quint64 reparseCountBefore = mReparseRequestCount;
     try {
         if (mEditorSettings->autoFormatWhenSaved()) {
             reformat(false);
@@ -413,7 +412,7 @@ bool Editor::save(bool force, bool doReparse) {
         return false;
     }
 
-    if (doReparse && isVisible()) {
+    if (doReparse && isVisible() && mReparseRequestCount == reparseCountBefore) {
         reparse();
         if (mEditorSettings->syntaxCheckWhenSave())
             checkSyntaxInBack();
@@ -487,13 +486,14 @@ bool Editor::saveAs(const QString &name, bool doCheckSyntax){
         mParser->invalidateFile(mFilename);
     }
 
+    const quint64 reparseCountBefore = mReparseRequestCount;
     if (mEditorSettings->autoFormatWhenSaved()) {
         reformat(false);
     } else if (mEditorSettings->removeTrailingSpacesWhenSaved()) {
         trimTrailingSpaces();
     }
     mFilename = newName;
-    setFileType(getFileType(mFilename));
+    setFileType(getFileType(mFilename), false);
     setStatusChanged(QSynedit::StatusChange::Custom0);
 
     if (mFileSystemWatcher)
@@ -514,7 +514,8 @@ bool Editor::saveAs(const QString &name, bool doCheckSyntax){
         setModified(false);
         setStatusChanged(QSynedit::StatusChange::Custom0);
 
-        reparse();
+        if (mReparseRequestCount == reparseCountBefore)
+            reparse();
         setReadOnly(shouldOpenInReadonly());
         if (!syntaxer() || syntaxer()->language() != QSynedit::ProgrammingLanguage::CPP) {
             mSyntaxIssues.clear();
@@ -1160,7 +1161,7 @@ void Editor::prepareHighlightTokens(
         }
     }
     QVector<PStatement> statements(tokens.size());
-    bool useTrace = mParser && mParser->enabled() && !mParser->parsing()
+    bool useTrace = mParser && !mParser->parsing()
             && highlightSyntaxer->language() == QSynedit::ProgrammingLanguage::CPP
             && lineContext.inActiveBranch && !lineContext.isIncludeLine;
     if (useTrace) {
@@ -1275,7 +1276,7 @@ void Editor::prepareHighlightToken(
                 background = highlightSyntaxer->identifierAttribute()->background();
             }
             return;
-        } else if (mParser->enabled() && tokenType == QSynedit::TokenType::Identifier) {
+        } else if (mParser && tokenType == QSynedit::TokenType::Identifier) {
             //Syntax color for different identifier types
             CharPos p{ch,line};
 
@@ -1469,7 +1470,7 @@ void Editor::mouseReleaseEvent(QMouseEvent *event)
                 QString filename = mParser->getHeaderFileName(mFilename,lineContent);
                 openFileInContext(filename, CharPos{0,0});
                 return;
-            } else if (mParser->enabled()) {
+            } else if (mParser) {
                 gotoDefinition(p);
                 return;
             }
@@ -1743,26 +1744,25 @@ Editor::PSyntaxIssue Editor::getSyntaxIssueAtPosition(const CharPos &pos)
 
 void Editor::onStatusChanged(QSynedit::StatusChanges changes)
 {
-    if (!changes.testFlag(QSynedit::StatusChange::FileLoaded)
-            && ((!changes.testFlag(QSynedit::StatusChange::ReadOnlyChanged)
-                 && !changes.testFlag(QSynedit::StatusChange::InsertMode)
-                 && (lineCount()!=mLineCount)
-                 && (lineCount()!=0) && ((mLineCount>0) || (lineCount()>1)))
-                ||
-            (mCurrentLineModified
-                && !changes.testFlag(QSynedit::StatusChange::ReadOnlyChanged)
-                && changes.testFlag(QSynedit::StatusChange::CaretY)))) {
-        mCurrentLineModified = false;
+    const bool lineCountChanged = (lineCount()!=mLineCount)
+            && (lineCount()!=0) && ((mLineCount>0) || (lineCount()>1));
+    const bool autoTriggered = mAutoReparseEnabled
+            && !changes.testFlag(QSynedit::StatusChange::FileLoaded)
+            && !changes.testFlag(QSynedit::StatusChange::ReadOnlyChanged)
+            && (changes.testFlag(QSynedit::StatusChange::MultiLineModified)
+                || (!changes.testFlag(QSynedit::StatusChange::InsertMode) && lineCountChanged)
+                || (mModifiedYetNotReparse && changes.testFlag(QSynedit::StatusChange::CaretY)));
+    if (changes.testFlag(QSynedit::StatusChange::Modified)) {
+        mModifiedYetNotReparse = true;
+        if (!mFilename.isEmpty())
+            mCanAutoSave = true;
+    }
+    mLineCount = lineCount();
+    if (autoTriggered) {
         reparse();
         if (mEditorSettings->syntaxCheckWhenLineChanged())
             checkSyntaxInBack();
         reparseTodo();
-    }
-    mLineCount = lineCount();
-    if (changes.testFlag(QSynedit::StatusChange::Modified)) {
-        mCurrentLineModified = true;
-        if (!mFilename.isEmpty())
-            mCanAutoSave = true;
     }
 
     if (changes.testFlag(QSynedit::StatusChange::CaretX)
@@ -2095,12 +2095,6 @@ void Editor::onParseFinished()
     mIdCache.clear();
     invalidateAllNonTempLineWidth();
     invalidate();
-}
-
-void Editor::setCppParser()
-{
-    if (mGetCppParserFunc)
-        setCppParser(mGetCppParserFunc(this));
 }
 
 void Editor::setCppParser(PCppParser parser)
@@ -3082,20 +3076,30 @@ Editor::QuoteStatus Editor::getQuoteStatus()
 
 void Editor::reparse()
 {
-    if (!mInited || !mCodeCompletionEnabled || !mParser)
+    if (!mAutoReparseEnabled || !mInited || !mCodeCompletionEnabled || !mParser)
         return;
     Q_ASSERT(syntaxer()->language() == QSynedit::ProgrammingLanguage::CPP);
-    if (!mParser->enabled())
-        return;
     // 省内存：超大文件不建符号表（代价是该文件没有补全）；0 表示不限制。
     const int maxLinesToParse = mCodeCompletionSettings ? mCodeCompletionSettings->maxLinesToParse() : 0;
     if (maxLinesToParse > 0 && lineCount() > maxLinesToParse)
         return;
+    mLineCount = lineCount();
+    mModifiedYetNotReparse = false;
+    ++mReparseRequestCount;
     CppParser::parseFileNonBlocking(mParser, mFilename, mContextFile);
+}
+
+void Editor::refreshAnalysis()
+{
+    reparse();
+    checkSyntaxInBack();
+    reparseTodo();
 }
 
 void Editor::reparseTodo()
 {
+    if (!mAutoReparseEnabled)
+        return;
     if (mEditorSettings->parseTodos())
         emit parseTodoRequested(mFilename, inProject());
 }
@@ -3363,7 +3367,7 @@ void Editor::showCompletion(const QString& preWord,bool autoComplete, CodeComple
         return;
     if (type==CodeCompletionType::KeywordsOnly) {
     } else {
-        if (!mParser || !mParser->enabled())
+        if (!mParser)
             return;
     }
 
@@ -4203,7 +4207,7 @@ void Editor::updateFunctionTip(bool showTip)
         return;
     }
 
-    if (!mParser || !mParser->enabled())
+    if (!mParser)
         return;
 
     bool isFunction = false;
@@ -4619,19 +4623,13 @@ void Editor::setFileType(FileType newFileType, bool parse)
     setUseCodeFolding(syntaxer()->supportFolding());
     applyColorScheme(mEditorSettings->colorScheme());
     ParserLanguage newLanguage = calcParserLanguage();
-    if (newLanguage == ParserLanguage::None)
-        setCppParser(nullptr);
-    if (oldLanguage != newLanguage) {
-        if (newLanguage != ParserLanguage::None)
-            setCppParser();
-        if (parse)
-            reparse();
-    }
+    emit fileTypeChanged(this);
+    if (parse && oldLanguage != newLanguage)
+        reparse();
     if (parse && syntaxer()->language() != oldSyntaxer->language()) {
         reparseTodo();
         checkSyntaxInBack();
     }
-    emit fileTypeChanged(this);
     emit statusChanged(QSynedit::StatusChange::Custom0);
 }
 
@@ -4728,16 +4726,6 @@ ColorManager *Editor::colorManager() const
 void Editor::setColorManager(ColorManager *newColorManager)
 {
     mColorManager = newColorManager;
-}
-
-const GetCppParserFunc &Editor::getCppParserFunc() const
-{
-    return mGetCppParserFunc;
-}
-
-void Editor::setGetCppParserFunc(const GetCppParserFunc &newGetCppParserFunc)
-{
-    mGetCppParserFunc = newGetCppParserFunc;
 }
 
 void Editor::setInProjectQueryFunc(const InProjectQueryFunc &newInProjectQueryFunc)
@@ -4936,10 +4924,8 @@ void Editor::setContextFile(const QString &newContextFile, bool parse)
         return;
     ParserLanguage oldLanguage = calcParserLanguage();
     mContextFile = s;
-    if (parse && oldLanguage!=calcParserLanguage()) {
-        setCppParser();
+    if (parse && oldLanguage!=calcParserLanguage())
         reparse();
-    }
 }
 
 Editor *Editor::syntaxCheckTargetEditor()
@@ -4996,18 +4982,6 @@ const std::shared_ptr<QHash<StatementKind, std::shared_ptr<ColorSchemeItem> > > 
 void Editor::setStatementColors(const std::shared_ptr<QHash<StatementKind, std::shared_ptr<ColorSchemeItem> > > &newStatementColors)
 {
     mStatementColors = newStatementColors;
-}
-
-void Editor::refreshProjectMembership()
-{
-    // membership is derived (see inProject()); only the parser switch and
-    // the reparse are real side effects. Reparse only when the parser
-    // actually switched - association calls that change nothing (e.g.
-    // clicking an already-associated unit) must not churn.
-    PCppParser oldParser = mParser;
-    setCppParser();
-    if (mParser != oldParser)
-        reparse();
 }
 
 void Editor::gotoDeclaration(const CharPos &pos)
@@ -5418,8 +5392,9 @@ void Editor::reformat(bool doReparse)
         return;
     QSet<int> breakpointsBackup = mBreakpointLines;
     QSet<int> bookmarksBackup = mBookmarkLines;
+    const quint64 reparseCountBefore = mReparseRequestCount;
     QSynEdit::replaceContent(newContent);
-    if (doReparse) {
+    if (doReparse && mReparseRequestCount == reparseCountBefore) {
         reparse();
         checkSyntaxInBack();
         reparseTodo();
@@ -5432,9 +5407,22 @@ void Editor::reformat(bool doReparse)
     }
 }
 
+void Editor::trimTrailingSpaces()
+{
+    // Removing line-end spaces moves no tokens, so keep AST and switch states untouched.
+    const bool oldAutoReparse = autoReparseEnabled();
+    const bool oldModifiedYetNotReparse = mModifiedYetNotReparse;
+    setAutoReparseEnabled(false);
+    auto restoreState = finally([this, oldAutoReparse, oldModifiedYetNotReparse] {
+        mModifiedYetNotReparse = oldModifiedYetNotReparse;
+        setAutoReparseEnabled(oldAutoReparse);
+    });
+    QSynEdit::trimTrailingSpaces();
+}
+
 void Editor::checkSyntaxInBack()
 {
-    if (!mInited)
+    if (!mAutoReparseEnabled || !mInited)
         return;
     if (readOnly())
         return;
@@ -5570,7 +5558,6 @@ void Editor::applySettings()
     options.setFlag(QSynedit::EditorOption::WordWrap, mWordWrap);
 
     options.setFlag(QSynedit::EditorOption::AutoIndent,mEditorSettings->autoIndent());
-    options.setFlag(QSynedit::EditorOption::TabsToSpaces,mEditorSettings->tabToSpaces());
 
     options.setFlag(QSynedit::EditorOption::KeepCaretX,mEditorSettings->keepCaretX());
     options.setFlag(QSynedit::EditorOption::EnhanceHomeKey,mEditorSettings->enhanceHomeKey());

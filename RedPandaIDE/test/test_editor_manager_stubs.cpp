@@ -5,6 +5,8 @@
 #include "src/debugger/debugger.h"
 #include "src/reformatter/astyleformatter.h"
 #include "src/utils/parser.h"
+#include "src/parser/cppparser.h"
+#include <QVector>
 
 MainWindow *pMainWindow = nullptr;
 Settings *pSettings = nullptr;
@@ -26,7 +28,15 @@ std::shared_ptr<BreakpointModel> Debugger::breakpointModel()
     return {};
 }
 
-void reconfigureCppParser(std::shared_ptr<CppParser>, const QStringList &, int) {}
+QVector<CppParser *> g_reconfiguredParsersForTest;
+
+void reconfigureCppParser(std::shared_ptr<CppParser> parser, const QStringList &, int)
+{
+    if (parser) {
+        g_reconfiguredParsersForTest.append(parser.get());
+        parser->resetForReuse();
+    }
+}
 
 SettingsPersistor &stubPersistor()
 {
@@ -99,8 +109,6 @@ CaretList &MainWindow::caretList()
 
 bool MainWindow::isClosingAll() const { return false; }
 bool MainWindow::isQuitting() const { return false; }
-bool MainWindow::openingFiles() const { return false; }
-bool MainWindow::openingProject() const { return false; }
 bool MainWindow::closingProject() const { return false; }
 void MainWindow::updateStatusbarForLineCol(const Editor *) {}
 void MainWindow::updateForStatusbarModeInfo(const Editor *) {}
@@ -118,6 +126,7 @@ void MainWindow::removeInfosForEditor() {}
 void MainWindow::refreshInfosForEditor(Editor *) {}
 void MainWindow::updateForEncodingInfo(const Editor *) {}
 void MainWindow::updateForLineEndingInfo(const Editor *) {}
+void MainWindow::updateForIndentInfo(const Editor *) {}
 void MainWindow::checkSyntaxInBack(Editor *) {}
 void MainWindow::logToolsOutput(const QString &) {}
 
@@ -155,6 +164,23 @@ bool Project::inProject(const Editor *) const
 PProjectUnit Project::findUnit(const Editor *) const
 {
     return {};
+}
+
+PProjectUnit Project::findUnit(const QString &) const
+{
+    return {};
+}
+
+const QByteArray &ProjectUnit::encoding() const
+{
+    static const QByteArray empty;
+    return empty;
+}
+
+ProjectOptions &Project::options()
+{
+    alignas(ProjectOptions) static unsigned char storage[sizeof(ProjectOptions)];
+    return *reinterpret_cast<ProjectOptions *>(storage);
 }
 
 void Project::closeUnit(PProjectUnit &) {}
