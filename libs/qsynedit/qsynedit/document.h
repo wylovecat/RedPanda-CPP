@@ -21,6 +21,7 @@
 #include <QMutex>
 #include <QVector>
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <QFile>
 #include "miscprocs.h"
@@ -30,6 +31,39 @@
 namespace QSynedit {
 
 class Document;
+
+struct LineToken {
+    int32_t pos;
+    int32_t len;
+    uint8_t attrSlot;
+    uint8_t tokenType;
+    uint8_t rainbowAttrIndex;
+    uint8_t lexState;
+    uint8_t tokenDetail;
+    uint8_t kind;
+};
+
+struct LineTokenList {
+    QVector<LineToken> tokens;
+    ProgrammingLanguage language = ProgrammingLanguage::Unknown;
+};
+
+struct LineTokenSnapshot {
+    QString text;
+    std::shared_ptr<const LineTokenList> tokens;
+    size_t lineSeq = 0;
+    bool cacheable = false;
+};
+
+struct DocumentTokenInfo {
+    bool cacheUsable = false;
+    bool found = false;
+    int start = 0;
+    QString text;
+    PTokenAttribute attr;
+    TokenType tokenType = TokenType::Default;
+    PSyntaxState syntaxState;
+};
 
 using SearchConfirmAroundProc = std::function<bool ()>;
 /**
@@ -127,6 +161,9 @@ private:
      */
     PSyntaxState mSyntaxState;
     size_t mLineSeq;
+    enum class TokenCacheMark { Unknown, Uncacheable };
+    std::shared_ptr<const LineTokenList> mTokens;
+    TokenCacheMark mTokenCacheMark = TokenCacheMark::Unknown;
     static size_t seqCounter;
     friend class Document;
 };
@@ -375,6 +412,11 @@ public:
      * @brief the document's language (a value, not the instance)
      */
     ProgrammingLanguage syntaxerLanguage() const;
+
+    // Thread-safe line token cache access. Snapshots hold their own immutable
+    // text and token copies so callers may consume them outside mMutex.
+    LineTokenSnapshot getLineTokenSnapshot(int line) const;
+    DocumentTokenInfo getTokenInfoAt(int line, int ch, bool needState) const;
     /**
      * @brief replace the document's syntaxer, reparse the whole document and
      * emit syntaxerChanged(). GUI thread only. Color schemes are a view-side
@@ -537,6 +579,10 @@ private:
     size_t doGetLineSeq(int line) const;
     PSyntaxState doGetSyntaxState(int line) const;
     void doSetSyntaxState(int line, const PSyntaxState &state);
+    void doSetLineText(int line, const QString &s);
+    void resetLineTokenCache(int line) const;
+    void clearTokenCacheFrom(int startLine) const;
+    void storeLineTokenCache(int line, const std::shared_ptr<LineTokenList> &list) const;
     void recordChange(DocumentChangeKind kind, int line, int count,
                       int startCh, int endCh, bool wholeLine);
     // reparse lines [startLine, endLine) with mSyntaxer and store the states;

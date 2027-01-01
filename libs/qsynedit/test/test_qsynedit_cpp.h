@@ -18,6 +18,7 @@ private slots:
     void test_multi_line_modified_status();
     void test_get_token_data();
     void test_get_token();
+    void test_get_token_attr_matches_uncached();
     void test_token_begin_data();
     void test_token_begin();
     void test_token_end_data();
@@ -150,6 +151,7 @@ private slots:
 
     void test_copy_paste_rawstring();
     void test_paste_multiline_auto_indent();
+    void test_indent_calc_cache_multiline();
     void test_cut_selection();
     void test_cut_current_line_without_selection();
     void test_paste_replaces_selection();

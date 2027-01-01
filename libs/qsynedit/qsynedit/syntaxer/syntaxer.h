@@ -24,6 +24,7 @@
 #include <QSet>
 #include <QVector>
 #include <QVariant>
+#include <cstdint>
 #include "../types.h"
 
 namespace QSynedit {
@@ -37,12 +38,20 @@ enum class IndentType {
     None
 };
 
+enum class IndentKeyword : uint8_t {
+    None = 0, If, For, Try, Catch, Else, While, Do
+};
+
+QString indentKeywordToString(IndentKeyword keyword);
+
 struct IndentInfo {
-    IndentType type;
-    size_t lineSeq;
-    QString keyword;
-    bool operator==(const IndentInfo &i2) const;
-    bool operator!=(const IndentInfo &i2) const { return !((*this)==i2); }
+    size_t lineSeq = 0;
+    IndentType type = IndentType::None;
+    IndentKeyword keyword = IndentKeyword::None;
+    bool operator==(const IndentInfo &i2) const {
+        return lineSeq == i2.lineSeq && type == i2.type && keyword == i2.keyword;
+    }
+    bool operator!=(const IndentInfo &i2) const { return !(*this == i2); }
 };
 
 struct BlockDelimiterEvent {
@@ -55,20 +64,19 @@ struct BlockDelimiterEvent {
 };
 
 struct SyntaxState {
+    QVector<BlockDelimiterEvent> blockEvents; // needed by block folding
+    QVector<IndentInfo> indents; // indents stack (needed by auto indent)
+    IndentInfo lastUnindent;
     int state;  // current syntax parsing state
     int blockLevel; // needed by block folding
     int blockStarted;  // needed by block folding
     int blockEnded;    // needed by block folding;
-    QVector<BlockDelimiterEvent> blockEvents;
     int braceLevel; // current braces embedding level (needed by rainbow color)
     int bracketLevel; // current brackets embedding level (needed by rainbow color)
     int parenthesisLevel; // current parenthesis embedding level (needed by rainbow color)
-//    int leftBraces; // unpairing left braces in the current line ( needed by block folding)
-//    int rightBraces; // unparing right braces in the current line (needed by block folding)
-    QVector<IndentInfo> indents; // indents stack (needed by auto indent)
-    IndentInfo lastUnindent;
     bool hasTrailingSpaces;
 
+    bool equalsFields(const SyntaxState &o) const;
     virtual bool equals(const std::shared_ptr<SyntaxState>& s2) const;
     IndentInfo getLastIndent();
     IndentType getLastIndentType();
@@ -91,6 +99,22 @@ enum class TokenType {
     Error,
     Embeded  //language embeded in others
     };
+
+enum class LineTokenKind : uint8_t {
+    None = 0,
+    LParen, RParen, LBracket, RBracket, LBrace, RBrace,
+    Semicolon, Colon, Comma,
+    If, Else, For, While, Do, Try, Catch
+};
+
+struct TokenScanMeta {
+    int attrSlot = -1;
+    TokenType tokenType = TokenType::Default;
+    int lexState = 0;
+    uint8_t tokenDetail = 0;
+    int bracketNestingSum = 0;
+    uint8_t kind = 0;
+};
 
 class TokenAttribute {
 public:
@@ -197,6 +221,12 @@ public:
     // transient parse state is not copied
     virtual std::shared_ptr<Syntaxer> createInstance() const = 0;
 
+    const PTokenAttribute &attributeForSlot(int slot) const;
+    bool hasAttributeSlot(int slot) const { return slot >= 0 && slot < mAttributeSlots.size(); }
+    TokenScanMeta currentTokenScanMeta() const;
+    virtual bool currentStateEquals(const PSyntaxState &other) const;
+    virtual PSyntaxState makeStateFromTokenMeta(int lexState, uint8_t tokenDetail) const;
+
 
 protected:
     PTokenAttribute mCommentAttribute;
@@ -206,8 +236,28 @@ protected:
     PTokenAttribute mWhitespaceAttribute;
     PTokenAttribute mSymbolAttribute;
 
-    void addAttribute(PTokenAttribute attribute) { mAttributes[attribute->name()]=attribute; }
-    void clearAttributes() { mAttributes.clear(); }
+    void addAttribute(PTokenAttribute attribute) {
+        auto it = mAttributes.constFind(attribute->name());
+        if (it == mAttributes.constEnd()) {
+            mAttributeSlots.append(attribute);
+        } else {
+            const TokenAttribute *oldPtr = it.value().get();
+            for (int i = 0; i < mAttributeSlots.size(); ++i) {
+                if (mAttributeSlots.at(i).get() == oldPtr) {
+                    mAttributeSlots[i] = attribute;
+                    break;
+                }
+            }
+        }
+        mAttributes[attribute->name()]=attribute;
+    }
+    void clearAttributes() { mAttributes.clear(); mAttributeSlots.clear(); }
+    int slotForAttribute(const PTokenAttribute &attr) const;
+
+    virtual int currentSyntaxStateValue() const { return 0; }
+    virtual uint8_t currentTokenDetailByte() const { return 0; }
+    virtual uint8_t currentLineTokenKindByte() const { return 0; }
+    virtual int currentBracketNestingSum() const { return 0; }
     virtual int attributesCount() const { return mAttributes.size(); }
     // copy attribute values + word-break chars into the target's own
     // attribute objects (nothing is shared); for subclasses' createInstance
@@ -216,6 +266,8 @@ protected:
 private:
     QMap<QString,PTokenAttribute> mAttributes;
     QSet<QChar> mWordBreakChars;
+    QVector<PTokenAttribute> mAttributeSlots;
+    PTokenAttribute mNullAttribute;
 };
 
 using PSyntaxer = std::shared_ptr<Syntaxer>;

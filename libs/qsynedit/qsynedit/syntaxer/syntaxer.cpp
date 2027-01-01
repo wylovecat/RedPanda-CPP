@@ -159,28 +159,29 @@ TokenAttribute::TokenAttribute(const QString &name):
 
 }
 
+bool SyntaxState::equalsFields(const SyntaxState &o) const
+{
+    return (state == o.state)
+            && (braceLevel == o.braceLevel)
+            && (bracketLevel == o.bracketLevel)
+            && (parenthesisLevel == o.parenthesisLevel)
+            && (blockLevel == o.blockLevel)
+            && (blockStarted == o.blockStarted)
+            && (blockEnded == o.blockEnded)
+            && (lastUnindent == o.lastUnindent)
+            && (indents == o.indents)
+            && (blockEvents == o.blockEvents);
+}
+
 bool SyntaxState::equals(const std::shared_ptr<SyntaxState> &s2) const
 {
-    if (s2 == nullptr)
-        return false;
-    // indents contains the information of brace/parenthesis/brackets embedded levels
-    return (state == s2->state)
-            && (blockLevel == s2->blockLevel) // needed by block folding
-            && (blockStarted == s2->blockStarted)  // needed by block folding
-            && (blockEnded == s2->blockEnded)    // needed by block folding;
-            && (blockEvents == s2->blockEvents)
-            && (braceLevel == s2->braceLevel) // current braces embedding level (needed by rainbow color)
-            && (bracketLevel == s2->bracketLevel) // current brackets embedding level (needed by rainbow color)
-            && (parenthesisLevel == s2->parenthesisLevel) // current parenthesis embedding level (needed by rainbow color)
-            && (indents == s2->indents)
-            && (lastUnindent == s2->lastUnindent)
-            ;
+    return s2 != nullptr && equalsFields(*s2);
 }
 
 IndentInfo SyntaxState::getLastIndent()
 {
     if (indents.isEmpty())
-        return IndentInfo{IndentType::None,0, ""};
+        return IndentInfo{};
     return indents.back();
 }
 
@@ -201,14 +202,27 @@ SyntaxState::SyntaxState():
     parenthesisLevel{0},
 //    leftBraces(0),
 //    rightBraces(0),
-    lastUnindent{IndentType::None,0,""},
     hasTrailingSpaces{false}
 {
 }
 
-bool IndentInfo::operator==(const IndentInfo &i2) const
+QString indentKeywordToString(IndentKeyword keyword)
 {
-    return type==i2.type && lineSeq==i2.lineSeq && keyword == i2.keyword;
+    switch (keyword) {
+    case IndentKeyword::If: return QStringLiteral("if");
+    case IndentKeyword::For: return QStringLiteral("for");
+    case IndentKeyword::Try: return QStringLiteral("try");
+    case IndentKeyword::Catch: return QStringLiteral("catch");
+    case IndentKeyword::Else: return QStringLiteral("else");
+    case IndentKeyword::While: return QStringLiteral("while");
+    case IndentKeyword::Do: return QStringLiteral("do");
+    default: return QString();
+    }
+}
+
+bool Syntaxer::currentStateEquals(const PSyntaxState &other) const
+{
+    return getState()->equals(other);
 }
 
 void Syntaxer::copySettingsTo(Syntaxer *target) const
@@ -221,6 +235,44 @@ void Syntaxer::copySettingsTo(Syntaxer *target) const
             targetAttr->copyFrom(*it.value());
     }
     target->mWordBreakChars = mWordBreakChars;
+}
+
+const PTokenAttribute &Syntaxer::attributeForSlot(int slot) const
+{
+    if (!hasAttributeSlot(slot)) {
+        Q_ASSERT(false);
+        return mNullAttribute;
+    }
+    return mAttributeSlots.at(slot);
+}
+
+int Syntaxer::slotForAttribute(const PTokenAttribute &attr) const
+{
+    const TokenAttribute *ptr = attr.get();
+    for (int i = 0; i < mAttributeSlots.size(); ++i) {
+        if (mAttributeSlots.at(i).get() == ptr)
+            return i;
+    }
+    return -1;
+}
+
+TokenScanMeta Syntaxer::currentTokenScanMeta() const
+{
+    TokenScanMeta m;
+    m.attrSlot = slotForAttribute(getTokenAttribute());
+    m.tokenType = getTokenType();
+    m.lexState = currentSyntaxStateValue();
+    m.tokenDetail = currentTokenDetailByte();
+    m.bracketNestingSum = currentBracketNestingSum();
+    m.kind = currentLineTokenKindByte();
+    return m;
+}
+
+PSyntaxState Syntaxer::makeStateFromTokenMeta(int lexState, uint8_t /*tokenDetail*/) const
+{
+    PSyntaxState state = std::make_shared<SyntaxState>();
+    state->state = lexState;
+    return state;
 }
 
 }
