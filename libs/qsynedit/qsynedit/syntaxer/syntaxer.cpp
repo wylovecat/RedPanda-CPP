@@ -168,8 +168,6 @@ bool SyntaxState::equalsFields(const SyntaxState &o) const
             && (blockLevel == o.blockLevel)
             && (blockStarted == o.blockStarted)
             && (blockEnded == o.blockEnded)
-            && (lastUnindent == o.lastUnindent)
-            && (indents == o.indents)
             && (blockEvents == o.blockEvents);
 }
 
@@ -178,31 +176,54 @@ bool SyntaxState::equals(const std::shared_ptr<SyntaxState> &s2) const
     return s2 != nullptr && equalsFields(*s2);
 }
 
-IndentInfo SyntaxState::getLastIndent()
+bool SyntaxStateData::equalsFields(const SyntaxState &o) const
 {
-    if (indents.isEmpty())
-        return IndentInfo{};
-    return indents.back();
+    return state == o.state
+            && braceLevel == o.braceLevel
+            && bracketLevel == o.bracketLevel
+            && parenthesisLevel == o.parenthesisLevel
+            && blockLevel == o.blockLevel
+            && blockStarted == o.blockStarted
+            && blockEnded == o.blockEnded
+            && blockEvents == o.blockEvents;
 }
 
-IndentType SyntaxState::getLastIndentType()
+SyntaxStateData::SyntaxStateData(const SyntaxState &s)
 {
-    if (indents.isEmpty())
-        return IndentType::None;
-    return indents.back().type;
+    *this = s;
 }
 
-SyntaxState::SyntaxState():
-    state{0},
-    blockLevel{0},
-    blockStarted{0},
-    blockEnded{0},
-    braceLevel{0},
-    bracketLevel{0},
-    parenthesisLevel{0},
-//    leftBraces(0),
-//    rightBraces(0),
-    hasTrailingSpaces{false}
+SyntaxStateData &SyntaxStateData::operator=(const SyntaxState &s)
+{
+    blockEvents = s.blockEvents;
+    state = s.state;
+    blockLevel = s.blockLevel;
+    blockStarted = s.blockStarted;
+    blockEnded = s.blockEnded;
+    braceLevel = s.braceLevel;
+    bracketLevel = s.bracketLevel;
+    parenthesisLevel = s.parenthesisLevel;
+    hasTrailingSpaces = s.hasTrailingSpaces;
+    lineFlags = s.lineFlags;
+    return *this;
+}
+
+SyntaxState::SyntaxState()
+    : SyntaxState(SyntaxStateData())
+{
+}
+
+SyntaxState::SyntaxState(const SyntaxStateData &d)
+    : blockEvents(d.blockEvents),
+      state(d.state),
+      blockLevel(d.blockLevel),
+      blockStarted(d.blockStarted),
+      blockEnded(d.blockEnded),
+      braceLevel(d.braceLevel),
+      bracketLevel(d.bracketLevel),
+      parenthesisLevel(d.parenthesisLevel),
+      hasTrailingSpaces(d.hasTrailingSpaces),
+      lineFlags(d.lineFlags)
 {
 }
 
@@ -249,9 +270,17 @@ const PTokenAttribute &Syntaxer::attributeForSlot(int slot) const
 int Syntaxer::slotForAttribute(const PTokenAttribute &attr) const
 {
     const TokenAttribute *ptr = attr.get();
+    if (!ptr)
+        return -1;
+    const unsigned int slot = static_cast<unsigned int>((reinterpret_cast<quintptr>(ptr) >> 4) & 3);
+    if (mSlotCachePtr[slot] == ptr)
+        return mSlotCacheVal[slot];
     for (int i = 0; i < mAttributeSlots.size(); ++i) {
-        if (mAttributeSlots.at(i).get() == ptr)
+        if (mAttributeSlots.at(i).get() == ptr) {
+            mSlotCachePtr[slot] = ptr;
+            mSlotCacheVal[slot] = i;
             return i;
+        }
     }
     return -1;
 }
@@ -268,11 +297,24 @@ TokenScanMeta Syntaxer::currentTokenScanMeta() const
     return m;
 }
 
+TokenScanMeta Syntaxer::currentCacheTokenMeta(int &outPos, int &outLen)
+{
+    outPos = getTokenPos();
+    outLen = getTokenLen();
+    TokenScanMeta m;
+    m.attrSlot = slotForAttribute(getTokenAttribute());
+    m.tokenType = getTokenType();
+    m.lexState = currentSyntaxStateValue();
+    m.tokenDetail = currentTokenDetailByte();
+    m.kind = currentLineTokenKindByte();
+    return m;
+}
+
 PSyntaxState Syntaxer::makeStateFromTokenMeta(int lexState, uint8_t /*tokenDetail*/) const
 {
-    PSyntaxState state = std::make_shared<SyntaxState>();
-    state->state = lexState;
-    return state;
+    SyntaxStateData d;
+    d.state = lexState;
+    return std::make_shared<SyntaxState>(d);
 }
 
 }
